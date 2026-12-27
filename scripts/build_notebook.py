@@ -26,26 +26,29 @@ NOTEBOOK_PATH = ROOT / "notebooks" / "auto_annotate.ipynb"
 # Cells
 # ---------------------------------------------------------------------------
 
-INTRO_MD = r"""# YOLO Auto-Annotation → LabelMe
+INTRO_MD = r"""# YOLO + Segment Anything → LabelMe
 
-Runs Ultralytics YOLO on a folder of images and writes one **LabelMe JSON** per image for human review.
+Runs Ultralytics YOLO on a folder of images, refines every YOLO box with **Segment Anything (SAM)** and writes one **LabelMe JSON polygon annotation** per image for human review — plus a **human review queue** for low-confidence images and an optional **evaluation report**.
 
-- Detection models (`yolo26n.pt`, custom detection `.pt`): **rectangles**
-- Instance-segmentation models (`yolo26n-seg.pt`, custom `-seg.pt`): **polygons** (simplified with a configurable pixel tolerance)
+- **YOLO + SAM (default, `SAM_MODEL = "sam2.1_t.pt"`):** every detection box prompts SAM, so each exported shape is a **polygon** (simplified with the `SIMPLIFY` pixel tolerance).
+- **YOLO only (`SAM_MODEL = ""`):** detection models (`yolo26n.pt`) export **rectangles**; instance-segmentation models (`yolo26n-seg.pt`) export their own polygons.
+- **Human review queue:** images with any object below `LOW_CONF` are copied with their JSON into `OUTPUT_DIR/review_queue/` (`queue.csv`, `queue.json`, `images/`, `annotations/`) so a reviewer can open them straight in LabelMe.
+- **Evaluation (optional):** set `GT_DIR` to a folder of LabelMe ground-truth JSONs to get precision, recall, F1, mask IoU and `failed_cases.csv` under `OUTPUT_DIR/evaluation/`.
 
 **How to run:** `Runtime ▸ Run all` (or run the cells top to bottom). Works in Google Colab and locally in Jupyter.
 
 | Step | Cell | What it does |
 |---|---|---|
-| 1 | Install | installs missing packages (Ultralytics, Pillow, PyYAML, tqdm, matplotlib) and loads the bundled `yolo_auto_annotate` package |
+| 1 | Install | installs missing packages (Ultralytics, Pillow, PyYAML, tqdm, numpy, matplotlib) and loads the bundled `yolo_auto_annotate` package |
 | 2 | Mount Drive | optional — only needed if images or outputs live in Google Drive |
-| 3 | Settings | folders, model, thresholds, class filter / class-name mapping |
-| 4 | Run | downloads 5 public sample images into `IMAGE_DIR` when it is empty, runs inference, writes JSON + CSV reports |
-| 5 | Preview | draws the **exported JSON** back onto the images as a sanity check |
-| 6 | Zip & download | self-contained zip (`annotations/` + `images/`) that still opens in LabelMe after unzipping anywhere |
+| 3 | Settings | folders, YOLO + SAM weights, thresholds, class filter / class-name mapping, review queue, ground-truth evaluation |
+| 4 | Run | downloads 5 public sample images into `IMAGE_DIR` when it is empty, runs YOLO → SAM, writes polygon JSON + CSV reports, updates the review queue and evaluates when `GT_DIR` is set |
+| 5 | Preview | draws the **exported JSON** back onto the images and summarizes the review queue / metrics |
+| 6 | Zip & download | self-contained zip (`annotations/` + `images/`, plus `review_queue/` and `evaluation/` when present) that still opens in LabelMe after unzipping anywhere |
 
 **Never overwrites:** existing JSON files are skipped unless `OVERWRITE` is ticked, so simply running the cell again resumes an interrupted run.
-**Review first:** images with any object below `LOW_CONF` (or a low mean confidence) are ranked first in the summary and reports.
+**Review first:** images with any object below `LOW_CONF` (or a low mean confidence) are ranked first in the summary and copied into the review queue.
+**Speed:** SAM segments at its own (1024 px) resolution, so a GPU runtime is strongly recommended (`Runtime ▸ Change runtime type ▸ T4 GPU`); on CPU each image can take a minute.
 
 > In Colab, if a later cell complains about a missing package right after installation, choose **Runtime ▸ Restart session** and run from the install cell again.
 """
@@ -70,6 +73,7 @@ REQUIRED_PACKAGES = [
     ("PIL", "Pillow>=10.0"),
     ("yaml", "PyYAML>=6.0"),
     ("tqdm", "tqdm>=4.66"),
+    ("numpy", "numpy>=1.24"),
     ("matplotlib", "matplotlib>=3.7"),
 ]
 missing = [req for module, req in REQUIRED_PACKAGES if importlib.util.find_spec(module) is None]
@@ -124,23 +128,28 @@ SETTINGS_MD = r"""### 3. Settings
 | Setting | Meaning |
 |---|---|
 | `IMAGE_DIR` | Folder with input images (`.jpg .jpeg .png .bmp .tif .tiff .webp`). When it is missing/empty and `FETCH_SAMPLES_IF_EMPTY` is ticked, the 5 public sample images are downloaded into it. |
-| `OUTPUT_DIR` | Where LabelMe JSON files and the CSV reports (`report.csv`, `report_summary.csv`) are written. |
-| `MODEL` | `yolo26n.pt` (detection → rectangles), `yolo26n-seg.pt` (segmentation → polygons), or any other Ultralytics weights name / custom `.pt` path. The task is detected from the weights. |
-| `CONF` / `IOU` / `IMGSZ` | Inference thresholds and image size. |
-| `DEVICE` | Blank = automatic. Or `cpu`, `0`, `cuda:0`, `mps`. |
-| `CLASSES` | Comma-separated **model** class names to keep, e.g. `person, car`. Blank = all classes. |
+| `OUTPUT_DIR` | Where LabelMe JSON files and the CSV reports (`report.csv`, `report_summary.csv`) are written, together with `review_queue/` and (when evaluating) `evaluation/`. |
+| `MODEL` | YOLO weights: `yolo26n.pt` (detector, boxes), `yolo26n-seg.pt` (own polygons) or any Ultralytics name / custom `.pt` path. |
+| `SAM_MODEL` | Segment Anything weights used to turn every YOLO box into a polygon: `sam2.1_t.pt` (default, fast), `sam2.1_s.pt` / `sam2.1_b.pt` / `sam2.1_l.pt`, `sam_b.pt`, `mobile_sam.pt`, or a path to custom SAM weights. Leave **blank** to disable SAM (YOLO-only: rectangles, or `*-seg` polygons). |
+| `CONF` / `IOU` / `IMGSZ` | YOLO thresholds and image size. |
+| `DEVICE` | Blank = automatic. Or `cpu`, `0`, `cuda:0`, `mps`. Applies to both YOLO and SAM. |
+| `CLASSES` | Comma-separated **model** class names to keep, e.g. `person, car` (applied before SAM, so filtered boxes never prompt SAM). Blank = all classes. |
 | `CLASS_MAP` | Rename classes, either inline (`person: pedestrian, car: vehicle`) or a path to a YAML/JSON file with `model class: new label` pairs. |
-| `SIMPLIFY` | Polygon simplification tolerance in pixels for segmentation models (`0` disables). |
-| `LOW_CONF` | Objects below this confidence flag their image for review; must be greater than `CONF`. |
+| `SIMPLIFY` | Polygon simplification tolerance in pixels for SAM / segmentation polygons (`0` disables). |
+| `LOW_CONF` | Objects below this confidence flag their image as low-confidence and copy it + its JSON into the review queue; must be greater than `CONF`. |
 | `OVERWRITE` | Unticked by default: existing JSON files are never touched. Tick it to regenerate them. |
+| `QUEUE_DIR` | Review queue folder. Blank = `OUTPUT_DIR/review_queue`. |
+| `GT_DIR` | Optional folder of LabelMe **ground-truth** JSONs mirroring the image folder (e.g. `gt/a.json` for `images/a.jpg`, or `gt/sub/b.json` with recursive folders). Leave blank to skip evaluation. |
+| `EVAL_IOU` | Mask IoU threshold at which a prediction matches a ground-truth object (default `0.5`). |
 
-**After changing any setting, re-run this cell before running the cells below** (or use `Runtime ▸ Run all`). Colab form fields only update the variables when their own cell runs, so editing `MODEL` and then running only "Run annotation" would still use the old model. The line printed under the form shows the values actually in effect.
+**After changing any setting, re-run this cell before running the cells below** (or use `Runtime ▸ Run all`). Colab form fields only update the variables when their own cell runs, so editing `MODEL` and then running only "Run annotation" would still use the old model. The lines printed under the form show the values actually in effect.
 """
 
 SETTINGS_CODE = r'''#@title 3. Settings { display-mode: "form" }
 IMAGE_DIR = "auto_annotate_work/images" #@param {type:"string"}
 OUTPUT_DIR = "auto_annotate_work/annotations" #@param {type:"string"}
 MODEL = "yolo26n.pt" #@param {type:"string"}
+SAM_MODEL = "sam2.1_t.pt" #@param {type:"string"}
 CONF = 0.25 #@param {type:"slider", min:0.05, max:0.95, step:0.05}
 IOU = 0.7 #@param {type:"slider", min:0.1, max:0.95, step:0.05}
 IMGSZ = 640 #@param {type:"integer"}
@@ -151,9 +160,13 @@ SIMPLIFY = 2.0 #@param {type:"number"}
 LOW_CONF = 0.5 #@param {type:"slider", min:0.15, max:0.95, step:0.05}
 OVERWRITE = False #@param {type:"boolean"}
 FETCH_SAMPLES_IF_EMPTY = True #@param {type:"boolean"}
+QUEUE_DIR = "" #@param {type:"string"}
+GT_DIR = "" #@param {type:"string"}
+EVAL_IOU = 0.5 #@param {type:"slider", min:0.05, max:0.95, step:0.05}
 
-print(f"Model: {MODEL} | conf: {CONF} | iou: {IOU} | imgsz: {IMGSZ} | device: {DEVICE or 'auto'}")
+print(f"YOLO: {MODEL} | SAM: {SAM_MODEL or 'off (YOLO only)'} | conf: {CONF} | iou: {IOU} | imgsz: {IMGSZ} | device: {DEVICE or 'auto'}")
 print(f"Classes to keep: {CLASSES or 'all'} | class map: {CLASS_MAP or 'none'} | simplify: {SIMPLIFY} | low_conf: {LOW_CONF}")
+print(f"Review queue: {QUEUE_DIR or 'OUTPUT_DIR/review_queue'} | GT dir: {GT_DIR or 'none (no evaluation)'} | eval_iou: {EVAL_IOU}")
 '''
 
 RUN_CODE = r'''#@title 4. Run annotation { display-mode: "form" }
@@ -171,10 +184,14 @@ if FETCH_SAMPLES_IF_EMPTY and (not image_dir.is_dir() or not any(p.is_file() for
     print(f"{image_dir} is empty -> downloading {len(SAMPLE_NAMES)} public sample images ...")
     fetch_sample_images(image_dir)
 
+queue_dir = Path(QUEUE_DIR.strip()).expanduser() if QUEUE_DIR.strip() else None
+gt_dir = Path(GT_DIR.strip()).expanduser() if GT_DIR.strip() else None
+
 settings = Settings(
     images=image_dir,
     output=output_dir,
     model=MODEL.strip(),
+    sam_model=SAM_MODEL.strip() or None,  # "" -> YOLO only (no SAM)
     conf=float(CONF),
     iou=float(IOU),
     imgsz=int(IMGSZ),
@@ -184,10 +201,19 @@ settings = Settings(
     simplify=float(SIMPLIFY),
     low_conf=float(LOW_CONF),
     overwrite=bool(OVERWRITE),
+    review_queue=queue_dir,
+    gt_dir=gt_dir,
+    eval_iou=float(EVAL_IOU),
 )
 print(f"Input : {image_dir}")
 print(f"Output: {output_dir}")
-print(f"Model : {settings.model} (task is detected from the weights)")
+if settings.sam_model:
+    print(f"Pipeline: YOLO ({settings.model}) + SAM ({settings.sam_model}) -> LabelMe polygons")
+else:
+    print(f"Pipeline: YOLO only ({settings.model}); task is detected from the weights")
+print(f"Review queue: {settings.resolved_review_queue_path()}")
+if settings.gt_dir is not None:
+    print(f"Evaluation: vs {settings.gt_dir} (mask IoU threshold {settings.eval_iou})")
 
 started = time.time()
 run = run_annotation(settings, progress=True)
@@ -198,7 +224,9 @@ print(f"Elapsed: {time.time() - started:.1f}s")
 
 PREVIEW_MD = r"""### 5. Preview exported annotations
 
-Reads the LabelMe JSON files from `OUTPUT_DIR` and draws their shapes over the images, so you can check placement before opening LabelMe. If boxes or polygons look right here, they will look right in LabelMe — both use the same pixel coordinates and EXIF-rotated image dimensions.
+Reads the LabelMe JSON files from `OUTPUT_DIR` (ignoring the `review_queue/` and `evaluation/` folders) and draws their shapes over the images, so you can check placement before opening LabelMe. If polygons look right here, they will look right in LabelMe — both use the same pixel coordinates and EXIF-rotated image dimensions.
+
+The cell also prints the **review queue** (pending / reviewed low-confidence images) and, when `GT_DIR` was set, the **evaluation metrics** (precision, recall, mask IoU, failed cases).
 """
 
 PREVIEW_CODE = r'''#@title 5. Preview exported annotations { display-mode: "form" }
@@ -214,8 +242,15 @@ COLORS = plt.get_cmap("tab10")
 
 
 def labelme_entries(out_dir):
+    # The review queue holds copies of annotated JSONs and evaluation/ holds
+    # metrics.json - neither should be previewed as an annotation.
+    skip_dirs = {(out_dir / "review_queue").resolve(), (out_dir / "evaluation").resolve()}
+    skip_dirs |= {manifest.parent.resolve() for manifest in out_dir.rglob("queue.json")}
     entries = []
     for json_path in sorted(out_dir.rglob("*.json")):
+        resolved = json_path.resolve()
+        if any(resolved.is_relative_to(skip) for skip in skip_dirs):
+            continue
         try:
             data = json.loads(json_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -282,6 +317,51 @@ else:
     plt.tight_layout()
     plt.show()
     print(f"Previewed {len(shown)} of {len(entries)} annotated image(s) from {output_dir}")
+
+# --- review queue summary (default OUTPUT_DIR/review_queue or custom QUEUE_DIR) ----
+queue_setting = str(globals().get("QUEUE_DIR", "") or "").strip()
+review_queue_dir = Path(queue_setting).expanduser() if queue_setting else output_dir / "review_queue"
+manifest_path = review_queue_dir / "queue.json"
+if manifest_path.is_file():
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    counts = manifest.get("counts", {})
+    print(
+        f"Review queue ({review_queue_dir}): {counts.get('pending', 0)} pending, "
+        f"{counts.get('reviewed', 0)} reviewed, {counts.get('total', 0)} total"
+    )
+    for item in manifest.get("items", [])[:5]:
+        mean_conf = item.get("mean_confidence")
+        mean_text = "n/a" if mean_conf is None else f"{mean_conf:.3f}"
+        print(
+            f"  #{item.get('rank')} [{item.get('status')}] {item.get('image')} "
+            f"(mean conf {mean_text}) - {item.get('reason') or 'low confidence'}"
+        )
+else:
+    print(f"Review queue: no queue.json in {review_queue_dir} yet (run the annotation cell first)")
+
+# --- evaluation summary (present only when GT_DIR was set) -------------------
+metrics_path = output_dir / "evaluation" / "metrics.json"
+if metrics_path.is_file():
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    overall = metrics.get("overall", {})
+
+    def _fmt_metric(value):
+        return "n/a" if value is None else f"{value:.4f}"
+
+    print(
+        f"Evaluation (IoU >= {metrics.get('iou_threshold')}): "
+        f"precision={_fmt_metric(overall.get('precision'))} "
+        f"recall={_fmt_metric(overall.get('recall'))} "
+        f"f1={_fmt_metric(overall.get('f1'))} "
+        f"mask_iou={_fmt_metric(overall.get('mask_iou'))}"
+    )
+    print(
+        f"  TP={overall.get('tp', 0)} FP={overall.get('fp', 0)} FN={overall.get('fn', 0)} | "
+        f"failed cases: {overall.get('failed_cases', 0)} -> "
+        f"{metrics_path.parent / 'failed_cases.csv'}"
+    )
+else:
+    print("Evaluation: no metrics.json (set GT_DIR and re-run the annotation cell to evaluate)")
 '''
 
 ZIP_MD = r"""### 6. Zip and download
@@ -291,10 +371,12 @@ Creates a **self-contained** review zip in `auto_annotate_work/`:
 ```
 <ZIP_NAME>.zip
 ├── annotations/   LabelMe JSON files (same sub-folders as OUTPUT_DIR) + CSV reports
-└── images/        the input images referenced by those JSON files
+├── images/        the input images referenced by those JSON files
+├── review_queue/  (only when images need review) queue.csv, queue.json, images/, annotations/
+└── evaluation/    (only when GT_DIR was set) metrics.json, per_image.csv, per_class.csv, failed_cases.csv
 ```
 
-Inside the zip, `imagePath` of each JSON copy is rewritten to point at the bundled `images/` copy, so the zip opens in LabelMe after unzipping anywhere (the JSON files in `OUTPUT_DIR` are not modified). Untick `INCLUDE_IMAGES` to zip only the JSON/CSV files.
+Inside the zip, `imagePath` of each JSON copy is rewritten to point at the bundled `images/` copy, so the zip opens in LabelMe after unzipping anywhere (the JSON files in `OUTPUT_DIR` are not modified). Queued JSONs already point at the queue's own `images/` copy. Untick `INCLUDE_IMAGES` to omit the top-level `images/` folder (JSON copies keep their original `imagePath`; the review queue still ships with its own `images/` copy when it has items).
 
 In Colab the browser downloads the zip automatically; in a local Jupyter it is simply saved to `auto_annotate_work/`.
 """
@@ -309,15 +391,24 @@ INCLUDE_IMAGES = True #@param {type:"boolean"}
 output_dir = Path(OUTPUT_DIR).expanduser()
 image_dir = Path(IMAGE_DIR).expanduser()
 zip_path = WORK_DIR / f"{ZIP_NAME}.zip"
+queue_setting = str(globals().get("QUEUE_DIR", "") or "").strip()
+queue_dir = Path(queue_setting).expanduser() if queue_setting else output_dir / "review_queue"
 
-build_review_zip(output_dir, image_dir, zip_path, include_images=bool(INCLUDE_IMAGES))
+build_review_zip(
+    output_dir, image_dir, zip_path, include_images=bool(INCLUDE_IMAGES), queue_dir=queue_dir
+)
 
 with zipfile.ZipFile(zip_path) as archive:
     names = archive.namelist()
 annotation_files = [n for n in names if n.startswith("annotations/")]
 image_files = [n for n in names if n.startswith("images/")]
+queue_files = [n for n in names if n.startswith("review_queue/")]
+eval_files = [n for n in names if n.startswith("evaluation/")]
 print(f"Zip: {zip_path} ({zip_path.stat().st_size / 1024:.1f} KB)")
-print(f"  {len(annotation_files)} annotation/report file(s), {len(image_files)} image(s)")
+print(
+    f"  {len(annotation_files)} annotation/report file(s), {len(image_files)} image(s), "
+    f"{len(queue_files)} review-queue file(s), {len(eval_files)} evaluation file(s)"
+)
 print("  Entries:", ", ".join(names[:6]) + (" ..." if len(names) > 6 else ""))
 
 if "google.colab" in sys.modules:
@@ -329,17 +420,35 @@ else:
 
 LABELME_MD = r"""### Reviewing the result in LabelMe
 
-1. Unzip `labelme_annotations.zip` (keep `annotations/` and `images/` next to each other).
+1. Unzip `labelme_annotations.zip` (keep the folders next to each other). The polygon annotations are in `annotations/`.
 2. Install LabelMe if needed: `pip install labelme` (or `conda install -c conda-forge labelme`).
 3. Open the annotations folder in LabelMe: `labelme annotations`
-4. Open any JSON, check/fix the shapes, and save with `Ctrl+S`. The pre-annotations are ordinary LabelMe files, so nothing else is needed.
+4. Open any JSON, check/fix the polygons, and save with `Ctrl+S`. The pre-annotations are ordinary LabelMe files, so nothing else is needed.
 5. Optional: once you have a fixed label list, create `labels.txt` (one label per line) and run `labelme annotations --labels labels.txt`.
+
+**Human review queue (low-confidence images)**
+
+- Images with any object below `LOW_CONF` (or a low mean confidence) are copied into `OUTPUT_DIR/review_queue/`:
+  - `queue.csv` / `queue.json` - one row per image, ranked by mean confidence, with `pending` / `reviewed` status;
+  - `images/<name>` + `annotations/<name>.json` - open this folder in LabelMe (`labelme review_queue/annotations`) to fix them in place.
+- The queue is persistent: re-running a batch keeps `reviewed` state for skipped images, reopens an image if it is regenerated still low-confidence, and removes it once it is no longer flagged.
+- Mark an image reviewed from a local terminal (`pip install -e .` once):
+  `yolo-auto-annotate --mark-reviewed horse.jpg --output auto_annotate_work/annotations`
+  or from Python in this notebook:
+  `from yolo_auto_annotate.review_queue import mark_reviewed; mark_reviewed(output_dir / "review_queue", "horse.jpg")`
+
+**Evaluation against ground truth**
+
+- Set `GT_DIR` to a folder of LabelMe JSONs that mirrors the image folder layout (`gt/a.json` for `images/a.jpg`; shapes may be `polygon` or `rectangle` - both are compared as rasterized masks).
+- After a run, `OUTPUT_DIR/evaluation/` contains `metrics.json`, `per_image.csv`, `per_class.csv` and `failed_cases.csv` (false positives / false negatives with best IoU, missing predictions, size mismatches, unreadable files and run failures).
+- A prediction matches a ground-truth object of the same label when their mask IoU is at least `EVAL_IOU`; precision = TP/(TP+FP), recall = TP/(TP+FN), and mask IoU is the mean IoU over matched pairs.
 
 **Next runs**
 
 - Re-running the annotation cell skips images whose JSON already exists. Tick `OVERWRITE` to regenerate them.
 - Point `IMAGE_DIR` at your own images (for example a Google Drive folder after mounting Drive) and set `FETCH_SAMPLES_IF_EMPTY` to `False`, or simply leave it ticked — it only downloads samples when `IMAGE_DIR` is empty.
-- Other weights: put a custom `best.pt` in Google Drive, set `MODEL` to its path (detection → rectangles; `-seg` models → polygons).
+- Other weights: put a custom `best.pt` in Google Drive, set `MODEL` to its path (the boxes are still refined by SAM when `SAM_MODEL` is set; blank `SAM_MODEL` gives rectangles for detectors and native polygons for `-seg` models).
+- SAM weights are downloaded automatically by Ultralytics on first use (`sam2.1_t.pt`, `sam2.1_s.pt`, `sam2.1_b.pt`, `sam2.1_l.pt`, `sam_b.pt`, `mobile_sam.pt`), or set `SAM_MODEL` to a custom path.
 """
 
 

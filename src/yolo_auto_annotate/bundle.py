@@ -5,6 +5,10 @@ annotations are zipped without their images, they no longer open anywhere
 else. This module copies each referenced image into ``images/`` inside the
 zip and rewrites ``imagePath`` in the zipped JSON copies so an extracted zip
 works out of the box. The JSON files on disk are never modified.
+
+When present, the v2 ``review_queue/`` (only if it has queued items) and
+``evaluation/`` folders are shipped alongside as top-level zip folders, and
+are excluded from the LabelMe annotation scan.
 """
 
 from __future__ import annotations
@@ -15,6 +19,9 @@ import posixpath
 import tempfile
 import zipfile
 from pathlib import Path
+
+from .evaluate import EVALUATION_DIRNAME
+from .review_queue import QUEUE_JSON, REVIEW_QUEUE_DIRNAME
 
 
 def _arcname_for_image(src: Path, image_dir: Path, used: set[str]) -> str:
@@ -34,12 +41,40 @@ def _arcname_for_image(src: Path, image_dir: Path, used: set[str]) -> str:
     return arc
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except OSError:  # pragma: no cover - defensive (broken links, ...)
+        return False
+
+
+def _folder_files(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
+    return sorted(p for p in root.rglob("*") if p.is_file() and not p.name.startswith("."))
+
+
+def _queue_has_items(queue_root: Path) -> bool:
+    """True when the queue manifest lists at least one item (or has no manifest)."""
+    if not queue_root.is_dir():
+        return False
+    manifest = queue_root / QUEUE_JSON
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(data, dict) and bool(data.get("items"))
+    return bool(_folder_files(queue_root))
+
+
 def build_review_zip(
     output_dir: str | Path,
     image_dir: str | Path,
     zip_path: str | Path,
     *,
     include_images: bool = True,
+    queue_dir: str | Path | None = None,
 ) -> Path:
     """Create ``zip_path`` from ``output_dir`` (JSON + CSV) and ``image_dir``.
 
@@ -47,11 +82,17 @@ def build_review_zip(
 
         annotations/<json and csv files, same sub-folders as output_dir>
         images/<input images referenced by the JSON files>
+        review_queue/<queue manifests, images/, annotations/>   (if non-empty)
+        evaluation/<metrics.json, CSV reports>                   (if present)
 
     With ``include_images=True`` the zipped JSON copies get an ``imagePath``
     that points at the bundled ``images/`` copy, so extracting the zip
     anywhere keeps the annotations linked to their images. With
     ``include_images=False`` JSON files are included unchanged.
+
+    ``queue_dir`` defaults to ``<output_dir>/review_queue``. Queued JSON copies
+    already point at the queue's own ``images/`` folder, so they stay valid
+    inside the zip.
     """
     out_root = Path(output_dir)
     img_root = Path(image_dir)
@@ -62,12 +103,21 @@ def build_review_zip(
         raise IsADirectoryError(f"zip path is a directory: {target}")
 
     target_resolved = target.resolve()
+    queue_root = Path(queue_dir) if queue_dir is not None else out_root / REVIEW_QUEUE_DIRNAME
+    eval_root = out_root / EVALUATION_DIRNAME
+    excluded_roots = [root for root in (queue_root, eval_root) if root.is_dir()]
+
+    def _excluded(path: Path) -> bool:
+        return any(_is_within(path, root) for root in excluded_roots)
+
     json_files = sorted(
         p
         for p in out_root.rglob("*.json")
-        if p.is_file() and p.resolve() != target_resolved
+        if p.is_file() and p.resolve() != target_resolved and not _excluded(p)
     )
-    csv_files = sorted(p for p in out_root.rglob("*.csv") if p.is_file())
+    csv_files = sorted(
+        p for p in out_root.rglob("*.csv") if p.is_file() and not _excluded(p)
+    )
 
     image_arcnames: dict[Path, str] = {}
     used_arcnames: set[str] = set()
@@ -118,6 +168,14 @@ def build_review_zip(
                 archive.write(csv_file, f"annotations/{rel_csv}")
             for source_image, arc_image in image_arcnames.items():
                 archive.write(source_image, arc_image)
+            if _queue_has_items(queue_root):
+                for queued_file in _folder_files(queue_root):
+                    arc = f"{REVIEW_QUEUE_DIRNAME}/{queued_file.relative_to(queue_root).as_posix()}"
+                    archive.write(queued_file, arc)
+            if eval_root.is_dir():
+                for eval_file in _folder_files(eval_root):
+                    arc = f"{EVALUATION_DIRNAME}/{eval_file.relative_to(eval_root).as_posix()}"
+                    archive.write(eval_file, arc)
         os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

@@ -36,6 +36,12 @@ def test_defaults_match_documented_values():
     assert s.recursive is False
     assert s.simplify == 2.0
     assert s.low_conf == 0.5
+    # v2 defaults keep the YOLO-only pipeline unless SAM is requested.
+    assert s.sam_model is None
+    assert s.review_queue is None
+    assert s.gt_dir is None
+    assert s.eval_iou == 0.5
+    assert s.pipeline_name == "yolo"
 
 
 def test_settings_coerces_paths_and_containers():
@@ -132,6 +138,16 @@ def test_flags_must_be_real_booleans():
         {"class_map": {1: "x"}},
         {"device": []},
         {"device": True},
+        {"sam_model": 5},
+        {"sam_model": ["sam2.1_t.pt"]},
+        {"review_queue": 5},
+        {"gt_dir": ["gt"]},
+        {"eval_iou": 0.0},
+        {"eval_iou": -0.5},
+        {"eval_iou": 1.01},
+        {"eval_iou": float("nan")},
+        {"eval_iou": "0.5"},
+        {"eval_iou": True},
     ],
 )
 def test_invalid_settings_are_rejected(kwargs):
@@ -149,6 +165,56 @@ def test_require_paths_and_report_resolution():
     assert s.require_paths() == (Path("imgs"), Path("out"))
     assert s.resolved_report_path() == Path("out") / "report.csv"
     assert Settings(images="i", output="o", report="r/custom.csv").resolved_report_path() == Path("r/custom.csv")
+
+
+def test_v2_settings_coercion_and_queue_resolution():
+    s = Settings(
+        images="i",
+        output="o",
+        sam_model="  sam2.1_t.pt ",
+        review_queue="custom_queue",
+        gt_dir=" gt_labels ",
+        eval_iou=0.75,
+    )
+    assert s.sam_model == "sam2.1_t.pt"
+    assert s.pipeline_name == "yolo_sam"
+    assert s.review_queue == Path("custom_queue")
+    assert s.gt_dir == Path("gt_labels")
+    assert s.eval_iou == 0.75
+    assert s.resolved_review_queue_path() == Path("custom_queue")
+
+    assert Settings(sam_model="   ").sam_model is None
+    assert Settings(sam_model="").pipeline_name == "yolo"
+    assert Settings(sam_model="sam_b.pt", eval_iou=1).eval_iou == 1.0
+    assert Settings(images="i", output="o").resolved_review_queue_path() == Path("o") / "review_queue"
+    # An explicit queue path does not need an output folder (used by --mark-reviewed).
+    assert Settings(review_queue="only_queue").resolved_review_queue_path() == Path("only_queue")
+    with pytest.raises(ConfigError, match="review queue"):
+        Settings(sam_model="sam_b.pt").resolved_review_queue_path()
+
+
+def test_v2_settings_in_yaml_config(tmp_path: Path):
+    cfg = tmp_path / "v2.yaml"
+    cfg.write_text(
+        "images: imgs\n"
+        "output: out\n"
+        "model: yolo26n.pt\n"
+        "sam_model: sam2.1_t.pt\n"
+        "review_queue: queue_dir\n"
+        "gt_dir: gt_labels\n"
+        "eval_iou: 0.6\n",
+        encoding="utf-8",
+    )
+    s = load_settings(cfg)
+    assert s.sam_model == "sam2.1_t.pt" and s.pipeline_name == "yolo_sam"
+    assert s.review_queue == Path("queue_dir")
+    assert s.gt_dir == Path("gt_labels")
+    assert s.eval_iou == 0.6
+
+    # An empty / null CLI override disables SAM again.
+    assert load_settings(cfg, overrides={"sam_model": ""}).sam_model is None
+    assert load_settings(cfg, overrides={"sam_model": None}).sam_model == "sam2.1_t.pt"
+    assert load_settings(cfg, overrides={"gt_dir": ""}).gt_dir is None
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +297,10 @@ def test_shipped_config_yaml_loads_and_is_valid():
     assert s.classes is None
     assert s.overwrite is False
     assert s.low_conf > s.conf
+    # v2 is the shipped project default: YOLO detector + SAM 2.1 tiny -> polygons.
+    assert s.sam_model == "sam2.1_t.pt"
+    assert s.pipeline_name == "yolo_sam"
+    assert s.review_queue is None and s.gt_dir is None and s.eval_iou == 0.5
 
 
 # ---------------------------------------------------------------------------

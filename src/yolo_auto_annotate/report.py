@@ -8,7 +8,10 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Sequence
+
+if TYPE_CHECKING:  # pragma: no cover - typing only (avoids an import cycle)
+    from .evaluate import EvaluationResult
 
 STATUS_PROCESSED = "processed"
 STATUS_SKIPPED_EXISTING = "skipped_existing"
@@ -75,6 +78,13 @@ class RunResult:
     output_dir: Path
     images_discovered: int
     summary_path: Path | None = None
+    pipeline: str = "yolo"
+    sam_model: str | None = None
+    review_queue_dir: Path | None = None
+    review_queue_pending: int = 0
+    review_queue_reviewed: int = 0
+    review_queue_total: int = 0
+    evaluation: "EvaluationResult | None" = None
 
     def __post_init__(self) -> None:
         if self.summary_path is None:
@@ -162,7 +172,14 @@ def build_summary_rows(run: RunResult) -> list[list[Any]]:
         ["run", "total_objects", sum(per_class.values())],
         ["run", "images_needing_review", len(review_images(run))],
         ["run", "model_task", run.task],
+        ["run", "pipeline", run.pipeline],
     ]
+    if run.sam_model:
+        rows.append(["run", "sam_model", run.sam_model])
+    if run.review_queue_dir is not None:
+        rows.append(["run", "review_queue_pending", run.review_queue_pending])
+        rows.append(["run", "review_queue_reviewed", run.review_queue_reviewed])
+        rows.append(["run", "review_queue_total", run.review_queue_total])
     for label, count in per_class.items():
         rows.append(["class", label, count])
     for rank, r in enumerate(review_images(run), start=1):
@@ -178,7 +195,30 @@ def build_summary_rows(run: RunResult) -> list[list[Any]]:
                 ),
             ]
         )
+    if run.evaluation is not None:
+        metrics = run.evaluation.metrics
+        overall = metrics.get("overall", {})
+        for key in (
+            "precision",
+            "recall",
+            "f1",
+            "mask_iou",
+            "mask_iou_over_gt",
+            "tp",
+            "fp",
+            "fn",
+            "gt_objects",
+            "pred_objects",
+            "failed_cases",
+        ):
+            value = overall.get(key)
+            rows.append(["eval", key, _fmt_metric(value) if isinstance(value, float) or value is None else value])
+        rows.append(["eval", "iou_threshold", metrics.get("iou_threshold", "")])
     return rows
+
+
+def _fmt_metric(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4f}"
 
 
 def _write_csv_atomic(
@@ -247,6 +287,34 @@ def format_summary(run: RunResult) -> str:
             )
     else:
         lines.append("Review first      : none flagged as low-confidence")
+    if run.pipeline == "yolo_sam":
+        lines.append(f"Pipeline          : YOLO + SAM ({run.sam_model})")
+    else:
+        lines.append(f"Pipeline          : YOLO ({run.task})")
+    if run.review_queue_dir is not None:
+        lines.append(
+            f"Review queue      : {run.review_queue_pending} pending, "
+            f"{run.review_queue_reviewed} reviewed -> {run.review_queue_dir}"
+        )
+    if run.evaluation is not None:
+        metrics = run.evaluation.metrics
+        overall = metrics.get("overall", {})
+        threshold = float(metrics.get("iou_threshold", 0.5))
+        lines.append(
+            "Evaluation        : "
+            f"precision={_fmt_metric(overall.get('precision'))} "
+            f"recall={_fmt_metric(overall.get('recall'))} "
+            f"f1={_fmt_metric(overall.get('f1'))} "
+            f"mask_iou={_fmt_metric(overall.get('mask_iou'))} "
+            f"(TP={overall.get('tp', 0)} FP={overall.get('fp', 0)} "
+            f"FN={overall.get('fn', 0)}, IoU>={threshold:.2f})"
+        )
+        failed = metrics.get("failed_cases", {})
+        counts = failed.get("counts", {}) or {}
+        counts_text = ", ".join(f"{kind}={count}" for kind, count in sorted(counts.items()))
+        suffix = f" ({counts_text})" if counts_text else ""
+        lines.append(f"Failed cases      : {failed.get('total', 0)}{suffix}")
+        lines.append(f"Evaluation report : {run.evaluation.metrics_path}")
     lines.append(f"Report            : {run.report_path}")
     lines.append(f"Summary           : {run.summary_path}")
     return "\n".join(lines)

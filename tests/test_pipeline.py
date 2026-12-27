@@ -11,21 +11,25 @@ import pytest
 from PIL import Image
 
 import yolo_auto_annotate.pipeline as pipeline
-from fakes import FakeModel, make_boxless_result, make_result
+from fakes import FakeModel, FakeSamModel, make_boxless_result, make_result, make_sam_result
 from yolo_auto_annotate.config import ConfigError, Settings
 from yolo_auto_annotate.inference import Detection, ModelLoadError
 from yolo_auto_annotate.labelme import load_labelme_json
 from yolo_auto_annotate.pipeline import build_shapes, plan_output_paths, run_annotation
+from yolo_auto_annotate.report import format_summary
+from yolo_auto_annotate.review_queue import load_queue, mark_reviewed
 
 
-def _run(tmp_path: Path, model: FakeModel, **overrides):
+def _run(tmp_path: Path, model: FakeModel, *, sam_model=None, **overrides):
     settings = Settings(
         images=tmp_path / "images",
         output=tmp_path / "out",
         **overrides,
     )
     messages: list[str] = []
-    run = run_annotation(settings, model=model, progress=False, echo=messages.append)
+    run = run_annotation(
+        settings, model=model, sam_model=sam_model, progress=False, echo=messages.append
+    )
     return run, messages
 
 
@@ -76,7 +80,7 @@ def test_detection_run_exports_labelme_json_and_reports(tmp_path: Path, write_im
     # --- exported JSON --------------------------------------------------
     out = tmp_path / "out"
     assert sorted(p.name for p in out.iterdir()) == [
-        "a.json", "b.json", "report.csv", "report_summary.csv",
+        "a.json", "b.json", "report.csv", "report_summary.csv", "review_queue",
     ]
     data = load_labelme_json(out / "a.json")
     assert list(data.keys()) == [
@@ -542,3 +546,470 @@ def test_model_is_loaded_from_settings_when_not_injected(tmp_path: Path, write_i
     assert loaded_with == ["my-custom.pt"]
     assert run.status_counts()["processed"] == 1
     assert run.task == "detect"
+
+
+# ---------------------------------------------------------------------------
+# v2: YOLO + SAM polygons
+# ---------------------------------------------------------------------------
+
+
+def _sam_handler(kwargs):
+    """Return one circle polygon per box prompt, sized to the box."""
+    polygons = []
+    for x1, y1, x2, y2 in kwargs["bboxes"]:
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        radius = max(min(x2 - x1, y2 - y1) / 2.0 - 1.0, 2.0)
+        polygons.append(_circle(cx, cy, radius, n=60))
+    return [make_sam_result(polygons)]
+
+
+def _write_gt(path: Path, shapes: list[tuple[str, str, list]], width: int, height: int) -> Path:
+    """Write a minimal LabelMe ground-truth JSON; shapes = [(label, type, points)]."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "version": "5.8.1",
+        "flags": {},
+        "shapes": [
+            {
+                "label": label,
+                "points": [[float(x), float(y)] for x, y in points],
+                "group_id": None,
+                "description": "",
+                "shape_type": shape_type,
+                "flags": {},
+            }
+            for label, shape_type, points in shapes
+        ],
+        "imagePath": f"../images/{path.stem}.jpg",
+        "imageData": None,
+        "imageHeight": height,
+        "imageWidth": width,
+    }
+    import json
+
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def test_sam_pipeline_exports_polygons_and_updates_review_queue(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(200, 200))
+    write_image("images/b.jpg", size=(200, 200))
+
+    calls = {"n": 0}
+
+    def detector(kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:  # a.jpg
+            return [
+                make_result(
+                    [
+                        (20, 20, 180, 180, 0.9, 0),   # person -> kept, renamed
+                        (50, 50, 150, 150, 0.4, 1),   # car -> kept, low confidence
+                        (10, 10, 40, 40, 0.7, 16),    # dog -> filtered out by classes
+                    ]
+                )
+            ]
+        return [make_result([(30, 30, 170, 170, 0.9, 0)])]  # b.jpg: person
+
+    sam = FakeSamModel(handler=_sam_handler)
+    settings = Settings(
+        images=tmp_path / "images",
+        output=tmp_path / "out",
+        sam_model="fake-sam.pt",
+        classes=("person", "car"),
+        class_map={"person": "pedestrian"},
+        simplify=2.0,
+        low_conf=0.5,
+    )
+    messages = []
+    run = run_annotation(
+        settings, model=FakeModel(detector), sam_model=sam, progress=False, echo=messages.append
+    )
+
+    # --- pipeline metadata ---------------------------------------------------
+    assert run.pipeline == "yolo_sam" and run.sam_model == "fake-sam.pt"
+    assert run.task == "detect"
+    assert (run.review_queue_pending, run.review_queue_reviewed, run.review_queue_total) == (1, 0, 1)
+    assert run.review_queue_dir == tmp_path / "out" / "review_queue"
+
+    # --- SAM was prompted only with kept/filtered boxes (one call per image) --
+    assert len(sam.calls) == 2
+    assert sam.prompts[0] == [[20.0, 20.0, 180.0, 180.0], [50.0, 50.0, 150.0, 150.0]]
+    assert sam.prompts[1] == [[30.0, 30.0, 170.0, 170.0]]
+    assert all(call["verbose"] is False and "device" not in call for call in sam.calls)
+    assert sam.calls[0]["source"].size == (200, 200)
+
+    # --- exported JSON: every shape is a simplified polygon ------------------
+    out = tmp_path / "out"
+    data_a = load_labelme_json(out / "a.json")
+    assert [s["label"] for s in data_a["shapes"]] == ["pedestrian", "car"]
+    for shape in data_a["shapes"]:
+        assert shape["shape_type"] == "polygon"
+        assert 3 <= len(shape["points"]) < 60  # 60-point circle was simplified
+        for x, y in shape["points"]:
+            assert 0 <= x <= 200 and 0 <= y <= 200
+    assert data_a["imageWidth"] == 200 and data_a["imageHeight"] == 200
+    data_b = load_labelme_json(out / "b.json")
+    assert [s["label"] for s in data_b["shapes"]] == ["pedestrian"]
+    assert data_b["shapes"][0]["shape_type"] == "polygon"
+
+    # --- confidence stats describe the exported polygons ---------------------
+    result_a, result_b = run.results
+    assert (result_a.image, result_a.num_objects) == ("a.jpg", 2)
+    assert result_a.class_counts == {"pedestrian": 1, "car": 1}
+    assert result_a.low_conf_objects == 1 and result_a.needs_review is True
+    assert result_a.mean_confidence == pytest.approx(0.65)
+    assert result_b.needs_review is False and result_b.num_objects == 1
+
+    # --- review queue holds only the low-confidence image --------------------
+    queue_dir = out / "review_queue"
+    assert any(m.startswith("[review] a.jpg -> review queue") for m in messages)
+    assert not any("b.jpg -> review queue" in m for m in messages)
+    assert (queue_dir / "images" / "a.jpg").is_file()
+    assert not (queue_dir / "images" / "b.jpg").exists()
+    queued_json = load_labelme_json(queue_dir / "annotations" / "a.json")
+    assert queued_json["imagePath"] == "../images/a.jpg"
+    assert (queue_dir / "annotations" / queued_json["imagePath"]).resolve().is_file()
+    assert queued_json["shapes"] == data_a["shapes"]
+    items = load_queue(queue_dir)
+    assert [(it.rank, it.image, it.status) for it in items] == [(1, "a.jpg", "pending")]
+    assert "low_conf_objects=1/2" in items[0].reasons
+
+    # --- reports / console summary -------------------------------------------
+    summary = _read_summary(out / "report_summary.csv")
+    assert summary["pipeline"] == "yolo_sam"
+    assert summary["sam_model"] == "fake-sam.pt"
+    assert summary["review_queue_pending"] == "1"
+    assert summary["review_queue_reviewed"] == "0"
+    assert summary["review_queue_total"] == "1"
+    text = format_summary(run)
+    assert "Pipeline          : YOLO + SAM (fake-sam.pt)" in text
+    assert f"Review queue      : 1 pending, 0 reviewed -> {queue_dir}" in text
+
+
+def test_sam_is_not_called_when_no_boxes_survive_and_failures_are_isolated(tmp_path: Path, write_image):
+    write_image("images/empty.jpg", size=(100, 80))
+    write_image("images/fail.jpg", size=(140, 80))
+    write_image("images/ok.jpg", size=(120, 80))
+
+    def detector(kwargs):
+        width = kwargs["source"].size[0]
+        if width == 140:  # fail.jpg: SAM will blow up for this image
+            return [make_result([(5, 5, 50, 50, 0.9, 0)])]
+        if width == 120:  # ok.jpg
+            return [make_result([(10, 10, 100, 70, 0.9, 0)])]
+        return [make_boxless_result()]  # empty.jpg -> nothing to prompt SAM with
+
+    def sam_handler(kwargs):
+        if kwargs["source"].size == (140, 80):
+            raise RuntimeError("SAM exploded")
+        return _sam_handler(kwargs)
+
+    sam = FakeSamModel(handler=sam_handler)
+    settings = Settings(
+        images=tmp_path / "images", output=tmp_path / "out", sam_model="fake.pt", low_conf=0.5
+    )
+    messages: list[str] = []
+    run = run_annotation(
+        settings, model=FakeModel(detector), sam_model=sam, progress=False, echo=messages.append
+    )
+
+    by_name = {r.image: r for r in run.results}
+    assert by_name["empty.jpg"].status == "processed" and by_name["empty.jpg"].num_objects == 0
+    assert by_name["ok.jpg"].status == "processed" and by_name["ok.jpg"].num_objects == 1
+    assert by_name["fail.jpg"].status == "failed"
+    assert "SAM inference failed" in by_name["fail.jpg"].error and "SAM exploded" in by_name["fail.jpg"].error
+    assert any(m.startswith("[failed] fail.jpg") for m in messages)
+    # SAM was never called for the image with no boxes.
+    assert all(call["source"].size != (100, 80) for call in sam.calls)
+    assert len(sam.calls) == 2
+    assert load_labelme_json(tmp_path / "out" / "empty.json")["shapes"] == []
+    assert load_labelme_json(tmp_path / "out" / "ok.json")["shapes"][0]["shape_type"] == "polygon"
+    assert not (tmp_path / "out" / "fail.json").exists()
+    assert run.status_counts()["failed"] == 1 and run.pipeline == "yolo_sam"
+
+
+def test_sam_model_is_loaded_from_settings_when_not_injected(tmp_path: Path, write_image, monkeypatch):
+    write_image("images/a.jpg", size=(100, 80))
+    loaded: list[str] = []
+    fake_sam = FakeSamModel(handler=_sam_handler)
+
+    def fake_load_sam(name: str):
+        loaded.append(name)
+        return fake_sam
+
+    monkeypatch.setattr(pipeline, "load_sam", fake_load_sam)
+    settings = Settings(
+        images=tmp_path / "images", output=tmp_path / "out", model="yolo.pt", sam_model="sam2.1_t.pt"
+    )
+    run = run_annotation(
+        settings,
+        model=FakeModel(handler=lambda kw: make_result([(10, 10, 90, 70, 0.9, 0)])),
+        progress=False,
+        echo=lambda _: None,
+    )
+    assert loaded == ["sam2.1_t.pt"]
+    assert len(fake_sam.calls) == 1
+    shapes = load_labelme_json(tmp_path / "out" / "a.json")["shapes"]
+    assert [s["shape_type"] for s in shapes] == ["polygon"]
+    assert run.pipeline == "yolo_sam"
+
+
+def test_sam_load_error_aborts_before_inference(tmp_path: Path, write_image, monkeypatch):
+    write_image("images/a.jpg", size=(100, 80))
+    model = FakeModel(handler=lambda kw: make_result([(10, 10, 90, 70, 0.9, 0)]))
+
+    def failing_load(name: str):
+        raise ModelLoadError(f"could not load SAM model {name!r}")
+
+    monkeypatch.setattr(pipeline, "load_sam", failing_load)
+    settings = Settings(
+        images=tmp_path / "images", output=tmp_path / "out", sam_model="missing-sam.pt"
+    )
+    with pytest.raises(ModelLoadError, match="could not load SAM model"):
+        run_annotation(settings, model=model, progress=False, echo=lambda _: None)
+    assert model.calls == []
+    assert not (tmp_path / "out" / "a.json").exists()
+
+
+def test_review_queue_lifecycle_across_runs(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    write_image("images/b.jpg", size=(120, 80))
+
+    def detector(a_conf: float, b_conf: float):
+        def handler(kwargs):
+            if kwargs["source"].size == (100, 80):
+                return [make_result([(10, 10, 50, 50, a_conf, 0)])]
+            return [make_result([(10, 10, 60, 60, b_conf, 0)])]
+
+        return FakeModel(handler)
+
+    queue_dir = tmp_path / "out" / "review_queue"
+
+    # Run 1: a.jpg low confidence, b.jpg fine.
+    run1, _ = _run(tmp_path, detector(0.4, 0.9))
+    assert (run1.review_queue_pending, run1.review_queue_reviewed) == (1, 0)
+    assert [it.image for it in load_queue(queue_dir)] == ["a.jpg"]
+
+    # Human reviews a.jpg.
+    assert mark_reviewed(queue_dir, "a.jpg") is True
+
+    # Run 2 (resume, nothing regenerated): reviewed state is preserved.
+    run2, messages2 = _run(tmp_path, detector(0.4, 0.9))
+    assert run2.status_counts()["skipped_existing"] == 2
+    assert (run2.review_queue_pending, run2.review_queue_reviewed, run2.review_queue_total) == (0, 1, 1)
+    assert [(it.image, it.status) for it in load_queue(queue_dir)] == [("a.jpg", "reviewed")]
+    assert not any(m.startswith("[review]") for m in messages2)
+
+    # Run 3 (overwrite): a.jpg is still low-confidence -> regenerated item is reopened.
+    run3, messages3 = _run(tmp_path, detector(0.45, 0.9), overwrite=True)
+    assert (run3.review_queue_pending, run3.review_queue_reviewed, run3.review_queue_total) == (1, 0, 1)
+    assert [(it.image, it.status) for it in load_queue(queue_dir)] == [("a.jpg", "pending")]
+    assert run3.review_queue_dir == queue_dir
+
+    # Run 4 (overwrite): everything is confident now -> queue is emptied and copies removed.
+    run4, _ = _run(tmp_path, detector(0.9, 0.9), overwrite=True)
+    assert (run4.review_queue_pending, run4.review_queue_reviewed, run4.review_queue_total) == (0, 0, 0)
+    assert load_queue(queue_dir) == []
+    assert not (queue_dir / "images" / "a.jpg").exists()
+    assert not (queue_dir / "annotations" / "a.json").exists()
+    assert (queue_dir / "queue.csv").is_file()
+    rows = _read_queue_csv(queue_dir)
+    assert rows == []
+
+
+def _read_queue_csv(queue_dir: Path) -> list[dict[str, str]]:
+    with open(queue_dir / "queue.csv", encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_custom_review_queue_location(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    custom = tmp_path / "elsewhere" / "my_queue"
+    run, _ = _run(
+        tmp_path,
+        FakeModel(handler=lambda kw: make_result([(10, 10, 50, 50, 0.4, 0)])),
+        review_queue=custom,
+    )
+    assert run.review_queue_dir == custom
+    assert (custom / "queue.json").is_file() and (custom / "images" / "a.jpg").is_file()
+    assert not (tmp_path / "out" / "review_queue").exists()
+
+
+def test_recursive_sam_queue_and_evaluation_paths(tmp_path: Path, write_image):
+    from yolo_auto_annotate.evaluate import evaluate_predictions
+
+    write_image("images/sub/x.jpg", size=(100, 80))
+    write_image("images/y.jpg", size=(120, 80))
+    gt_dir = tmp_path / "gt"
+    _write_gt(gt_dir / "sub" / "x.json", [("person", "rectangle", [(5, 5), (40, 40)])], 100, 80)
+    _write_gt(gt_dir / "y.json", [("person", "rectangle", [(5, 5), (40, 40)])], 120, 80)
+
+    def detector(kwargs):
+        if kwargs["source"].size == (100, 80):  # sub/x.jpg -> low confidence
+            return [make_result([(5, 5, 40, 40, 0.4, 0)])]
+        return [make_result([(5, 5, 40, 40, 0.9, 0)])]  # y.jpg -> confident
+
+    sam = FakeSamModel(handler=_sam_handler)
+    settings = Settings(
+        images=tmp_path / "images",
+        output=tmp_path / "out",
+        recursive=True,
+        sam_model="fake.pt",
+        gt_dir=gt_dir,
+    )
+    run = run_annotation(
+        settings, model=FakeModel(detector), sam_model=sam, progress=False, echo=lambda _: None
+    )
+    queue_dir = tmp_path / "out" / "review_queue"
+    items = load_queue(queue_dir)
+    assert [(it.image, it.queued_image, it.queued_json) for it in items] == [
+        ("sub/x.jpg", "images/sub/x.jpg", "annotations/sub/x.json")
+    ]
+    queued_json = load_labelme_json(queue_dir / "annotations" / "sub" / "x.json")
+    assert queued_json["imagePath"] == "../../images/sub/x.jpg"
+    assert (queue_dir / "annotations" / "sub" / queued_json["imagePath"]).resolve().is_file()
+
+    # Evaluation matches recursive GT paths and compares SAM polygon masks against
+    # rectangle GT; verify files & structure here (IoU numbers are covered in test_evaluate).
+    assert run.evaluation is not None
+    assert (tmp_path / "out" / "evaluation" / "metrics.json").is_file()
+    metrics = run.evaluation.metrics
+    assert metrics["images"]["total"] == 2 and metrics["images"]["evaluated"] == 2
+    assert metrics["overall"]["gt_objects"] == 2 and metrics["overall"]["pred_objects"] == 2
+    # The SAM circle touches the box only near the middle: IoU is well below 1.
+    assert 0.0 < metrics["overall"]["mask_iou"] < 1.0
+    assert metrics["images"]["gt_without_image"] == 0
+
+
+# ---------------------------------------------------------------------------
+# v2: evaluation wiring in the pipeline
+# ---------------------------------------------------------------------------
+
+
+def test_pipeline_writes_evaluation_reports_and_summary(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(200, 200))
+    write_image("images/b.jpg", size=(200, 200))
+    gt_dir = tmp_path / "gt"
+    _write_gt(
+        gt_dir / "a.json",
+        [
+            ("person", "rectangle", [(20, 20), (180, 180)]),
+            ("car", "rectangle", [(120, 100), (160, 140)]),
+        ],
+        200,
+        200,
+    )
+    _write_gt(gt_dir / "b.json", [("dog", "rectangle", [(100, 50), (200, 150)])], 200, 200)
+
+    calls = {"n": 0}
+
+    def detector(kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:  # a.jpg
+            return [
+                make_result(
+                    [
+                        (20, 20, 180, 180, 0.9, 0),  # person -> TP
+                        (10, 10, 60, 60, 0.4, 1),    # car -> FP (GT car is elsewhere)
+                    ]
+                )
+            ]
+        return [make_result([(100, 50, 200, 150, 0.9, 0)])]  # b.jpg: person vs GT dog
+
+    run, messages = _run(tmp_path, FakeModel(detector), gt_dir=gt_dir)
+
+    out = tmp_path / "out"
+    evaluation = run.evaluation
+    assert evaluation is not None
+    assert evaluation.metrics_path == out / "evaluation" / "metrics.json"
+    for name in ("metrics.json", "per_image.csv", "per_class.csv", "failed_cases.csv"):
+        assert (out / "evaluation" / name).is_file()
+
+    overall = evaluation.metrics["overall"]
+    assert (overall["gt_objects"], overall["pred_objects"]) == (3, 3)
+    assert (overall["tp"], overall["fp"], overall["fn"]) == (1, 2, 2)
+    assert overall["precision"] == pytest.approx(1 / 3)
+    assert overall["recall"] == pytest.approx(1 / 3)
+    assert overall["f1"] == pytest.approx(1 / 3)
+    assert overall["mask_iou"] == 1.0
+    assert overall["mask_iou_over_gt"] == pytest.approx(1 / 3)
+    assert overall["failed_cases"] == 4
+    assert evaluation.metrics["failed_cases"]["counts"] == {
+        "false_negative": 2,
+        "false_positive": 2,
+    }
+    # Pipeline echoes evaluation failures as [eval] lines.
+    assert any(m.startswith("[eval] a.jpg: false_positive [car]") for m in messages)
+    assert any(m.startswith("[eval] b.jpg: false_positive [person]") for m in messages)
+
+    # Summary CSV gains an "eval" section.
+    with open(out / "report_summary.csv", encoding="utf-8", newline="") as handle:
+        rows = list(csv.reader(handle))[1:]
+    eval_rows = {key: value for section, key, value in rows if section == "eval"}
+    assert eval_rows["precision"] == "0.3333"
+    assert eval_rows["recall"] == "0.3333"
+    assert eval_rows["f1"] == "0.3333"
+    assert eval_rows["mask_iou"] == "1.0000"
+    assert eval_rows["mask_iou_over_gt"] == "0.3333"
+    assert eval_rows["tp"] == "1" and eval_rows["fp"] == "2" and eval_rows["fn"] == "2"
+    assert eval_rows["failed_cases"] == "4"
+    assert eval_rows["iou_threshold"] == "0.5"
+    assert [r for r in rows if r and r[0] == "eval"][-1] == ["eval", "iou_threshold", "0.5"]
+
+    text = format_summary(run)
+    assert (
+        "Evaluation        : precision=0.3333 recall=0.3333 f1=0.3333 mask_iou=1.0000 "
+        "(TP=1 FP=2 FN=2, IoU>=0.50)" in text
+    )
+    assert "Failed cases      : 4 (false_negative=2, false_positive=2)" in text
+    assert f"Evaluation report : {out / 'evaluation' / 'metrics.json'}" in text
+
+
+def test_pipeline_custom_eval_iou_threshold(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    gt_dir = tmp_path / "gt"
+    # GT rectangle shifted 25px relative to the 41x41 prediction: overlap 16x41, IoU ~= 0.242.
+    _write_gt(gt_dir / "a.json", [("person", "rectangle", [(25, 0), (65, 40)])], 100, 80)
+    model = FakeModel(handler=lambda kw: make_result([(0, 0, 40, 40, 0.9, 0)]))
+
+    loose, _ = _run(tmp_path, model, gt_dir=gt_dir, eval_iou=0.2)
+    assert loose.evaluation is not None
+    assert loose.evaluation.metrics["iou_threshold"] == 0.2
+    assert loose.evaluation.metrics["overall"]["tp"] == 1
+
+    strict, _ = _run(tmp_path, FakeModel(handler=model.handler), gt_dir=gt_dir, eval_iou=0.3)
+    assert strict.evaluation is not None
+    assert strict.evaluation.metrics["overall"]["tp"] == 0
+    assert strict.evaluation.metrics["overall"]["fp"] == 1
+    assert strict.evaluation.metrics["overall"]["fn"] == 1
+
+
+def test_pipeline_skipped_existing_images_are_still_evaluated(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    gt_dir = tmp_path / "gt"
+    _write_gt(gt_dir / "a.json", [("person", "rectangle", [(10, 10), (50, 50)])], 100, 80)
+    model = FakeModel(handler=lambda kw: make_result([(10, 10, 50, 50, 0.9, 0)]))
+
+    first, _ = _run(tmp_path, model)
+    assert first.evaluation is None
+    assert not (tmp_path / "out" / "evaluation").exists()
+
+    second, _ = _run(tmp_path, FakeModel(), gt_dir=gt_dir)
+    assert second.status_counts()["skipped_existing"] == 1
+    assert second.evaluation is not None
+    assert second.evaluation.metrics["overall"]["tp"] == 1
+    assert second.evaluation.metrics["overall"]["precision"] == 1.0
+
+
+def test_pipeline_gt_dir_errors_abort_before_inference(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    model = FakeModel(handler=lambda kw: make_result([(1, 2, 30, 40, 0.9, 0)]))
+    with pytest.raises(FileNotFoundError, match="ground-truth folder does not exist"):
+        _run(tmp_path, model, gt_dir=tmp_path / "missing_gt")
+    gt_file = tmp_path / "gt.txt"
+    gt_file.write_text("x", encoding="utf-8")
+    with pytest.raises(NotADirectoryError, match="not a folder"):
+        _run(tmp_path, model, gt_dir=gt_file)
+    assert model.calls == []
+    assert not (tmp_path / "out").exists()

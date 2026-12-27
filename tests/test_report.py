@@ -222,3 +222,137 @@ def test_format_summary_without_review_or_objects():
     assert "Objects           : 0" in text
     assert "Review first      : none flagged as low-confidence" in text
     assert "Objects per class" not in text
+
+
+# ---------------------------------------------------------------------------
+# v2: pipeline / review queue / evaluation summary fields
+# ---------------------------------------------------------------------------
+
+
+def _eval_stub(overall_overrides=None, *, failed_counts=None, iou_threshold=0.5):
+    from types import SimpleNamespace
+
+    overall = {
+        "gt_objects": 3,
+        "pred_objects": 3,
+        "tp": 1,
+        "fp": 2,
+        "fn": 2,
+        "precision": 1 / 3,
+        "recall": 0.5,
+        "f1": 0.4,
+        "mask_iou": 0.75,
+        "mask_iou_over_gt": 0.25,
+        "failed_cases": 4,
+    }
+    overall.update(overall_overrides or {})
+    counts = {"false_negative": 2, "false_positive": 2} if failed_counts is None else failed_counts
+    metrics = {
+        "version": 1,
+        "iou_threshold": iou_threshold,
+        "overall": overall,
+        "failed_cases": {"total": sum(counts.values()), "counts": counts},
+    }
+    return SimpleNamespace(metrics=metrics, metrics_path=Path("out/evaluation/metrics.json"))
+
+
+def _v2_run():
+    run = _sample_run()
+    run.pipeline = "yolo_sam"
+    run.sam_model = "sam2.1_t.pt"
+    run.review_queue_dir = Path("out/review_queue")
+    run.review_queue_pending = 1
+    run.review_queue_reviewed = 2
+    run.review_queue_total = 3
+    run.evaluation = _eval_stub()
+    return run
+
+
+def test_v2_summary_rows_include_pipeline_queue_and_evaluation():
+    rows = build_summary_rows(_v2_run())
+    run_rows = {key: value for section, key, value in rows if section == "run"}
+    assert run_rows["pipeline"] == "yolo_sam"
+    assert run_rows["sam_model"] == "sam2.1_t.pt"
+    assert run_rows["review_queue_pending"] == 1
+    assert run_rows["review_queue_reviewed"] == 2
+    assert run_rows["review_queue_total"] == 3
+
+    eval_rows = [(key, value) for section, key, value in rows if section == "eval"]
+    assert eval_rows == [
+        ("precision", "0.3333"),
+        ("recall", "0.5000"),
+        ("f1", "0.4000"),
+        ("mask_iou", "0.7500"),
+        ("mask_iou_over_gt", "0.2500"),
+        ("tp", 1),
+        ("fp", 2),
+        ("fn", 2),
+        ("gt_objects", 3),
+        ("pred_objects", 3),
+        ("failed_cases", 4),
+        ("iou_threshold", 0.5),
+    ]
+    # The eval section comes after the class/review sections.
+    sections = [section for section, _, _ in rows]
+    assert sections.index("eval") > max(i for i, s in enumerate(sections) if s == "review")
+    assert sections.index("eval") > max(i for i, s in enumerate(sections) if s == "class")
+
+
+def test_v2_format_summary_prints_pipeline_queue_and_evaluation():
+    run = _v2_run()
+    text = format_summary(run)
+    lines = text.splitlines()
+    assert "Pipeline          : YOLO + SAM (sam2.1_t.pt)" in lines
+    assert f"Review queue      : 1 pending, 2 reviewed -> {run.review_queue_dir}" in lines
+    assert (
+        "Evaluation        : precision=0.3333 recall=0.5000 f1=0.4000 mask_iou=0.7500 "
+        "(TP=1 FP=2 FN=2, IoU>=0.50)" in lines
+    )
+    assert "Failed cases      : 4 (false_negative=2, false_positive=2)" in lines
+    assert f"Evaluation report : {run.evaluation.metrics_path}" in lines
+    # Evaluation/queue lines are printed before the report paths.
+    assert lines.index("Failed cases      : 4 (false_negative=2, false_positive=2)") < next(
+        i for i, line in enumerate(lines) if line.startswith("Report            :")
+    )
+
+
+def test_v1_style_run_has_no_v2_lines_or_rows():
+    run = _sample_run()
+    text = format_summary(run)
+    assert "Pipeline          : YOLO (detect)" in text
+    for absent in ("Review queue", "Evaluation", "Failed cases", "YOLO + SAM"):
+        assert absent not in text
+    rows = build_summary_rows(run)
+    run_rows = {key: value for section, key, value in rows if section == "run"}
+    assert run_rows["pipeline"] == "yolo"
+    assert "sam_model" not in run_rows
+    assert "review_queue_pending" not in run_rows
+    assert not [row for row in rows if row[0] == "eval"]
+
+
+def test_v2_summary_with_no_matches_uses_na_and_zero_failures():
+    run = _sample_run()
+    run.pipeline = "yolo_sam"
+    run.sam_model = "sam_b.pt"
+    run.review_queue_dir = Path("out/review_queue")
+    run.evaluation = _eval_stub(
+        {
+            "gt_objects": 0, "pred_objects": 0, "tp": 0, "fp": 0, "fn": 0,
+            "precision": None, "recall": None, "f1": None, "mask_iou": None,
+            "mask_iou_over_gt": None, "failed_cases": 0,
+        },
+        failed_counts={},
+        iou_threshold=0.6,
+    )
+    text = format_summary(run)
+    assert (
+        "Evaluation        : precision=n/a recall=n/a f1=n/a mask_iou=n/a "
+        "(TP=0 FP=0 FN=0, IoU>=0.60)" in text
+    )
+    assert "Failed cases      : 0" in "\n".join(
+        line for line in text.splitlines() if line.startswith("Failed cases")
+    )
+    assert "Failed cases      : 0 (" not in text
+    eval_rows = {key: value for section, key, value in build_summary_rows(run) if section == "eval"}
+    assert eval_rows["precision"] == "n/a" and eval_rows["mask_iou"] == "n/a"
+    assert eval_rows["tp"] == 0 and eval_rows["iou_threshold"] == 0.6

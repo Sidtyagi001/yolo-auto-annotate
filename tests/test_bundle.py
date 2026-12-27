@@ -198,3 +198,148 @@ def test_empty_output_dir_makes_empty_zip(tmp_path: Path):
     (tmp_path / "out").mkdir()
     zip_path = build_review_zip(tmp_path / "out", tmp_path / "images", tmp_path / "bundle.zip")
     assert _names(zip_path) == []
+
+
+# ---------------------------------------------------------------------------
+# v2: review queue + evaluation folders in the bundle
+# ---------------------------------------------------------------------------
+
+
+def _annotate_v2(tmp_path: Path, *, with_eval: bool = True, queue_dir: Path | None = None) -> tuple[Path, Path]:
+    """a.jpg is low-confidence (queued), b.jpg is confident; optional GT evaluation."""
+    from fakes import FakeSamModel, make_sam_result
+
+    images = tmp_path / "images"
+    out = tmp_path / "out"
+    images.mkdir(exist_ok=True)
+
+    def detector(kwargs):
+        if kwargs["source"].size == (100, 80):
+            return [make_result([(10, 10, 60, 50, 0.4, 0)])]  # flagged
+        return [make_result([(10, 10, 60, 50, 0.9, 0)])]
+
+    sam = FakeSamModel(
+        handler=lambda kw: [make_sam_result([[(10, 10), (60, 10), (60, 50), (10, 50)] for _ in kw["bboxes"]])]
+    )
+    gt_dir = None
+    if with_eval:
+        gt_dir = tmp_path / "gt"
+        gt_dir.mkdir()
+        data = {
+            "version": "5.8.1", "flags": {},
+            "shapes": [{
+                "label": "person", "points": [[10.0, 10.0], [60.0, 50.0]], "group_id": None,
+                "description": "", "shape_type": "rectangle", "flags": {},
+            }],
+            "imagePath": "x.jpg", "imageData": None, "imageHeight": 80, "imageWidth": 100,
+        }
+        (gt_dir / "a.json").write_text(json.dumps(data), encoding="utf-8")
+    settings = Settings(
+        images=images,
+        output=out,
+        model="yolo.pt",
+        sam_model="fake-sam.pt",
+        review_queue=queue_dir,
+        gt_dir=gt_dir,
+    )
+    run_annotation(settings, model=FakeModel(detector, task="detect"), sam_model=sam, progress=False, echo=lambda _: None)
+    return images, out
+
+
+def test_zip_bundles_review_queue_and_evaluation_outside_annotations(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    write_image("images/b.jpg", size=(120, 80))
+    images, out = _annotate_v2(tmp_path)
+
+    # Pre-conditions from the pipeline.
+    assert (out / "review_queue" / "queue.json").is_file()
+    assert (out / "evaluation" / "metrics.json").is_file()
+
+    zip_path = build_review_zip(out, images, tmp_path / "bundle.zip")
+
+    assert _names(zip_path) == [
+        "annotations/a.json",
+        "annotations/b.json",
+        "annotations/report.csv",
+        "annotations/report_summary.csv",
+        "evaluation/failed_cases.csv",
+        "evaluation/metrics.json",
+        "evaluation/per_class.csv",
+        "evaluation/per_image.csv",
+        "images/a.jpg",
+        "images/b.jpg",
+        "review_queue/annotations/a.json",
+        "review_queue/images/a.jpg",
+        "review_queue/queue.csv",
+        "review_queue/queue.json",
+    ]
+    extract_dir = tmp_path / "extracted"
+    with zipfile.ZipFile(zip_path) as archive:
+        archive.extractall(extract_dir)
+    # Annotation JSONs are rewritten as usual.
+    data = json.loads((extract_dir / "annotations" / "a.json").read_text(encoding="utf-8"))
+    assert data["imagePath"] == "../images/a.jpg"
+    assert (extract_dir / "annotations" / data["imagePath"]).resolve().is_file()
+    # Queued JSON still points at the queued image copy inside the zip.
+    queued = json.loads((extract_dir / "review_queue" / "annotations" / "a.json").read_text(encoding="utf-8"))
+    assert queued["imagePath"] == "../images/a.jpg"
+    assert (extract_dir / "review_queue" / "annotations" / queued["imagePath"]).resolve().is_file()
+    assert json.loads((extract_dir / "evaluation" / "metrics.json").read_text(encoding="utf-8"))["overall"]["tp"] == 1
+
+
+def test_zip_omits_review_queue_when_empty_and_no_evaluation(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    images, out = _annotate(tmp_path)  # confident image, no GT
+    assert (out / "review_queue").is_dir() and (out / "evaluation").exists() is False
+
+    zip_path = build_review_zip(out, images, tmp_path / "bundle.zip")
+
+    names = _names(zip_path)
+    assert names == [
+        "annotations/a.json",
+        "annotations/report.csv",
+        "annotations/report_summary.csv",
+        "images/a.jpg",
+    ]
+    assert not any(name.startswith(("review_queue/", "evaluation/")) for name in names)
+
+
+def test_zip_with_custom_queue_dir_outside_output(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    write_image("images/b.jpg", size=(120, 80))
+    custom_queue = tmp_path / "custom_queue"
+    images, out = _annotate_v2(tmp_path, with_eval=False, queue_dir=custom_queue)
+    assert (custom_queue / "queue.json").is_file()
+    assert not (out / "review_queue").exists()
+
+    zip_path = build_review_zip(out, images, tmp_path / "bundle.zip", queue_dir=custom_queue)
+
+    assert _names(zip_path) == [
+        "annotations/a.json",
+        "annotations/b.json",
+        "annotations/report.csv",
+        "annotations/report_summary.csv",
+        "images/a.jpg",
+        "images/b.jpg",
+        "review_queue/annotations/a.json",
+        "review_queue/images/a.jpg",
+        "review_queue/queue.csv",
+        "review_queue/queue.json",
+    ]
+
+
+def test_zip_excludes_custom_named_queue_inside_output_from_annotation_scan(tmp_path: Path, write_image):
+    write_image("images/a.jpg", size=(100, 80))
+    write_image("images/b.jpg", size=(120, 80))
+    custom_queue = tmp_path / "out" / "qa_queue"
+    images, out = _annotate_v2(tmp_path, with_eval=False, queue_dir=custom_queue)
+
+    zip_path = build_review_zip(out, images, tmp_path / "bundle.zip", queue_dir=custom_queue)
+
+    names = _names(zip_path)
+    # The custom queue's JSONs are not scanned as annotations ...
+    assert "annotations/qa_queue/annotations/a.json" not in names
+    # ... and are shipped under the canonical review_queue/ prefix instead.
+    assert "review_queue/annotations/a.json" in names
+    assert "review_queue/images/a.jpg" in names
+    assert "annotations/a.json" in names and "annotations/b.json" in names

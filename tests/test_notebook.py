@@ -89,8 +89,9 @@ def test_form_parameters_present():
     code_sources = [_source(cell) for cell in notebook["cells"] if cell["cell_type"] == "code"]
     settings_cell = next(src for src in code_sources if "#@title 3. Settings" in src)
     for name in (
-        "IMAGE_DIR", "OUTPUT_DIR", "MODEL", "CONF", "IOU", "IMGSZ", "DEVICE",
+        "IMAGE_DIR", "OUTPUT_DIR", "MODEL", "SAM_MODEL", "CONF", "IOU", "IMGSZ", "DEVICE",
         "CLASSES", "CLASS_MAP", "SIMPLIFY", "LOW_CONF", "OVERWRITE", "FETCH_SAMPLES_IF_EMPTY",
+        "QUEUE_DIR", "GT_DIR", "EVAL_IOU",
     ):
         assert re.search(rf"^{name} = .*#@param", settings_cell, re.MULTILINE), name
 
@@ -131,6 +132,9 @@ def test_bundled_package_imports_standalone(tmp_path: Path):
         "from yolo_auto_annotate.bundle import build_review_zip\n"
         "from yolo_auto_annotate.samples import SAMPLE_NAMES, fetch_sample_images\n"
         "from yolo_auto_annotate.config import Settings, parse_class_map_spec\n"
+        "from yolo_auto_annotate.review_queue import mark_reviewed, update_review_queue\n"
+        "from yolo_auto_annotate.evaluate import evaluate_predictions\n"
+        "from yolo_auto_annotate.inference import load_sam, refine_with_sam\n"
         "from pathlib import Path\n"
         "assert Path(yolo_auto_annotate.__file__).resolve().is_relative_to(Path(sys.path[0]).resolve())\n"
         "print(yolo_auto_annotate.__version__, len(SAMPLE_NAMES))\n"
@@ -158,3 +162,15 @@ def test_notebook_covers_required_features():
     assert "plt.show()" in text and "shape_type" in text
     assert "files.download(str(zip_path))" in text
     assert "build_review_zip(" in text
+    # v2: YOLO + SAM pipeline, human review queue, evaluation
+    assert 'SAM_MODEL = "sam2.1_t.pt"' in text
+    assert "sam_model=SAM_MODEL.strip() or None" in text
+    assert "review_queue=queue_dir" in text
+    assert "gt_dir=gt_dir" in text
+    assert "eval_iou=float(EVAL_IOU)" in text
+    assert "review_queue" in text and "queue.json" in text
+    assert "metrics.json" in text and "failed_cases.csv" in text
+    assert "mark_reviewed" in text
+    # Preview and zip cells ignore the queue/evaluation folders when scanning annotations.
+    assert "skip_dirs" in text
+    assert "queue_dir=queue_dir" in text

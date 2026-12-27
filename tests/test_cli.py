@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import yolo_auto_annotate.pipeline as pipeline
-from fakes import FakeModel, make_result
+from fakes import FakeModel, FakeSamModel, make_result, make_sam_result
 from yolo_auto_annotate import __version__
 from yolo_auto_annotate.cli import main
 from yolo_auto_annotate.inference import ModelLoadError
@@ -302,7 +302,8 @@ def test_cli_version_and_help_exit_zero(capsys, cwd):
     help_text = capsys.readouterr().out
     for flag in ("--images", "--output", "--model", "--conf", "--iou", "--imgsz", "--device",
                  "--classes", "--class-map", "--simplify", "--overwrite", "--low-conf",
-                 "--report", "--recursive", "--config"):
+                 "--report", "--recursive", "--config",
+                 "--sam-model", "--queue", "--gt-dir", "--eval-iou", "--mark-reviewed"):
         assert flag in help_text
 
 
@@ -326,3 +327,195 @@ def test_installed_console_script_prints_version(cwd):
     )
     assert result.returncode == 0, result.stderr
     assert __version__ in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# v2: YOLO + SAM, review queue, evaluation flags
+# ---------------------------------------------------------------------------
+
+
+def _install_fake_sam(monkeypatch, handler=None):
+    sam = FakeSamModel(
+        handler=handler
+        or (lambda kw: [make_sam_result([[(10, 10), (60, 10), (60, 50), (10, 50)] for _ in kw["bboxes"]])])
+    )
+    loaded: list[str] = []
+
+    def fake_loader(name: str):
+        loaded.append(name)
+        return sam
+
+    monkeypatch.setattr(pipeline, "load_sam", fake_loader)
+    sam.loaded_with = loaded  # type: ignore[attr-defined]
+    return sam
+
+
+def test_cli_sam_model_flag_exports_polygons_and_prints_pipeline(monkeypatch, capsys, write_image, cwd):
+    write_image("images/a.jpg", size=(100, 80))
+    fake = _install_fake(monkeypatch, lambda kw: [make_result([(10, 10, 60, 50, 0.9, 0)])])
+    sam = _install_fake_sam(monkeypatch)
+
+    rc = main(["--images", "images", "--output", "out", "--sam-model", "fake-sam.pt", "--no-progress"])
+
+    assert rc == 0
+    assert sam.loaded_with == ["fake-sam.pt"]
+    assert sam.prompts == [[[10.0, 10.0, 60.0, 50.0]]]
+    data = load_labelme_json(cwd / "out" / "a.json")
+    assert [(s["label"], s["shape_type"]) for s in data["shapes"]] == [("person", "polygon")]
+    out = capsys.readouterr().out
+    assert "Pipeline          : YOLO + SAM (fake-sam.pt)" in out
+    assert "Review queue      : 0 pending, 0 reviewed ->" in out
+    assert "review_queue" in out
+    assert (cwd / "out" / "review_queue" / "queue.json").is_file()
+    assert sorted(p.name for p in (cwd / "out").iterdir()) == [
+        "a.json", "report.csv", "report_summary.csv", "review_queue",
+    ]
+    assert fake.loaded_with == ["yolo26n.pt"]
+
+
+def test_cli_sam_model_empty_string_disables_config_sam_model(monkeypatch, capsys, write_image, cwd):
+    (cwd / "config.yaml").write_text(
+        "images: images\noutput: out\nsam_model: fake-sam.pt\n", encoding="utf-8"
+    )
+    write_image("images/a.jpg", size=(100, 80))
+    _install_fake(monkeypatch, lambda kw: [make_result([(10, 10, 60, 50, 0.9, 0)])])
+
+    def must_not_load_sam(name: str):
+        raise AssertionError("load_sam must not be called when --sam-model is empty")
+
+    monkeypatch.setattr(pipeline, "load_sam", must_not_load_sam)
+
+    rc = main(["--sam-model", "", "--no-progress"])
+
+    assert rc == 0
+    data = load_labelme_json(cwd / "out" / "a.json")
+    assert data["shapes"][0]["shape_type"] == "rectangle"
+    out = capsys.readouterr().out
+    assert "Pipeline          : YOLO (detect)" in out
+    assert "YOLO + SAM" not in out
+
+
+def test_cli_sam_load_failure_exits_2(monkeypatch, capsys, write_image, cwd):
+    write_image("images/a.jpg", size=(100, 80))
+    fake = _install_fake(monkeypatch, PERSON_CAR)
+
+    def failing_loader(name: str):
+        raise ModelLoadError(f"could not load SAM model {name!r}: no such weights")
+
+    monkeypatch.setattr(pipeline, "load_sam", failing_loader)
+
+    rc = main(["--images", "images", "--output", "out", "--sam-model", "bad-sam.pt", "--no-progress"])
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "error:" in err and "could not load SAM model 'bad-sam.pt'" in err
+    assert fake.calls == []
+
+
+def test_cli_gt_dir_and_eval_iou_flags_write_evaluation(monkeypatch, capsys, write_image, cwd):
+    write_image("images/a.jpg", size=(100, 80))
+    _install_fake(monkeypatch, lambda kw: [make_result([(10, 10, 50, 50, 0.9, 0)])])
+    gt_dir = cwd / "gt"
+    gt_dir.mkdir()
+    gt_json = {
+        "version": "5.8.1", "flags": {},
+        "shapes": [{
+            "label": "person", "points": [[10.0, 10.0], [50.0, 50.0]], "group_id": None,
+            "description": "", "shape_type": "rectangle", "flags": {},
+        }],
+        "imagePath": "a.jpg", "imageData": None, "imageHeight": 80, "imageWidth": 100,
+    }
+    (gt_dir / "a.json").write_text(json.dumps(gt_json), encoding="utf-8")
+
+    rc = main(
+        ["--images", "images", "--output", "out", "--gt-dir", "gt", "--no-progress"]
+    )
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert (
+        "Evaluation        : precision=1.0000 recall=1.0000 f1=1.0000 mask_iou=1.0000 "
+        "(TP=1 FP=0 FN=0, IoU>=0.50)" in out
+    )
+    assert "Failed cases      : 0" in out
+    metrics = json.loads((cwd / "out" / "evaluation" / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["iou_threshold"] == 0.5 and metrics["overall"]["tp"] == 1
+    for name in ("per_image.csv", "per_class.csv", "failed_cases.csv"):
+        assert (cwd / "out" / "evaluation" / name).is_file()
+
+    rc = main(
+        ["--images", "images", "--output", "out2", "--gt-dir", "gt", "--eval-iou", "0.4", "--no-progress"]
+    )
+    assert rc == 0
+    metrics2 = json.loads((cwd / "out2" / "evaluation" / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics2["iou_threshold"] == 0.4
+
+
+def test_cli_evaluation_errors(monkeypatch, capsys, write_image, cwd):
+    write_image("images/a.jpg", size=(100, 80))
+    fake = _install_fake(monkeypatch, PERSON_CAR)
+
+    assert main(["--images", "images", "--output", "out", "--gt-dir", "gt", "--no-progress"]) == 2
+    assert "ground-truth folder does not exist" in capsys.readouterr().err
+
+    (cwd / "gt").mkdir()
+    assert main(["--images", "images", "--output", "out", "--gt-dir", "gt", "--eval-iou", "0"]) == 2
+    assert "eval_iou" in capsys.readouterr().err
+    assert main(["--images", "images", "--output", "out", "--gt-dir", "gt", "--eval-iou", "1.5"]) == 2
+    assert "eval_iou" in capsys.readouterr().err
+    assert fake.calls == []
+
+
+def test_cli_mark_reviewed_updates_queue_without_running_inference(monkeypatch, capsys, write_image, cwd):
+    write_image("images/a.jpg", size=(100, 80))
+    fake = _install_fake(monkeypatch, lambda kw: [make_result([(10, 10, 50, 50, 0.4, 0)])])
+
+    assert main(["--images", "images", "--output", "out", "--no-progress"]) == 0
+    captured = capsys.readouterr().out
+    assert "Review queue      : 1 pending, 0 reviewed ->" in captured
+    calls_after_run = len(fake.calls)
+    queue_json = cwd / "out" / "review_queue" / "queue.json"
+    assert json.loads(queue_json.read_text(encoding="utf-8"))["counts"] == {
+        "pending": 1, "reviewed": 0, "total": 1,
+    }
+
+    # Mark reviewed: no inference is run.
+    rc = main(["--mark-reviewed", "a.jpg", "--output", "out"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[reviewed] a.jpg ->" in out and "review_queue" in out
+    assert len(fake.calls) == calls_after_run
+    queue = json.loads(queue_json.read_text(encoding="utf-8"))
+    assert queue["counts"] == {"pending": 0, "reviewed": 1, "total": 1}
+    assert queue["items"][0]["status"] == "reviewed"
+
+    # Unknown image -> exit code 2.
+    assert main(["--mark-reviewed", "nope.jpg", "--output", "out"]) == 2
+    err = capsys.readouterr().err
+    assert "no unambiguous queued image 'nope.jpg'" in err
+
+    # No queue location at all (no --output, no config, no --queue) -> exit code 2.
+    assert main(["--mark-reviewed", "a.jpg"]) == 2
+    assert "review queue" in capsys.readouterr().err
+
+    # Explicit --queue works without needing --output.
+    rc = main(["--mark-reviewed", "a.jpg", "--queue", "out/review_queue"])
+    assert rc == 0
+    assert "[reviewed] a.jpg" in capsys.readouterr().out
+
+
+def test_cli_queue_flag_custom_directory(monkeypatch, capsys, write_image, cwd):
+    write_image("images/a.jpg", size=(100, 80))
+    _install_fake(monkeypatch, lambda kw: [make_result([(10, 10, 50, 50, 0.4, 0)])])
+
+    rc = main(
+        ["--images", "images", "--output", "out", "--queue", "custom_q", "--no-progress"]
+    )
+
+    assert rc == 0
+    assert (cwd / "custom_q" / "queue.json").is_file()
+    assert (cwd / "custom_q" / "images" / "a.jpg").is_file()
+    assert not (cwd / "out" / "review_queue").exists()
+    out = capsys.readouterr().out
+    assert "Review queue      : 1 pending, 0 reviewed ->" in out
+    assert "custom_q" in out

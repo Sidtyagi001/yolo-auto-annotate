@@ -80,3 +80,56 @@ class FakeModel:
     def sources(self) -> list[tuple[int, int]]:
         """``(width, height)`` of every image passed to predict."""
         return [tuple(kwargs["source"].size) for kwargs in self.calls]
+
+
+def make_sam_result(polygons: Sequence[Sequence[Sequence[float]] | None] | None = None) -> SimpleNamespace:
+    """Build a fake Ultralytics SAM result with ``masks.xy`` polygons."""
+    return SimpleNamespace(
+        masks=SimpleNamespace(
+            xy=[
+                None if poly is None else [[float(x), float(y)] for x, y in poly]
+                for poly in (polygons or [])
+            ]
+        )
+    )
+
+
+def make_sam_result_without_masks() -> SimpleNamespace:
+    return SimpleNamespace(masks=None)
+
+
+class FakeSamModel:
+    """Stands in for ``ultralytics.SAM``: records prompts, returns scripted masks."""
+
+    def __init__(
+        self,
+        polygons: Sequence[Sequence[Sequence[float]] | None] | None = None,
+        handler: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
+        self.task = "segment"
+        self.polygons = list(polygons or [])
+        self.handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    def predict(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if self.handler is not None:
+            outcome = self.handler(kwargs)
+        else:
+            count = len(kwargs.get("bboxes") or [])
+            if self.polygons:
+                polys = [self.polygons[i % len(self.polygons)] for i in range(count)]
+            else:
+                polys = [None] * count
+            outcome = [make_sam_result(polys)]
+        if outcome is None:
+            return []
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if isinstance(outcome, (list, tuple)):
+            return outcome
+        return [outcome]
+
+    @property
+    def prompts(self) -> list[list[list[float]]]:
+        return [list(kwargs.get("bboxes") or []) for kwargs in self.calls]

@@ -1,4 +1,4 @@
-"""Annotation pipeline: discover images, run YOLO, export LabelMe JSON, report."""
+"""Annotation pipeline: discover images, run YOLO (+ SAM), export LabelMe JSON, report."""
 
 from __future__ import annotations
 
@@ -10,14 +10,17 @@ from typing import Any, Callable, Sequence
 from tqdm import tqdm
 
 from .config import ConfigError, Settings
+from .evaluate import evaluate_predictions
 from .images import ImageLoadError, discover_images, load_image_rgb
 from .inference import (
     Detection,
     InferenceError,
     filter_and_rename,
     load_model,
+    load_sam,
     model_task,
     predict,
+    refine_with_sam,
 )
 from .labelme import (
     Annotation,
@@ -37,6 +40,7 @@ from .report import (
     summary_path_for,
     write_reports,
 )
+from .review_queue import ReviewCandidate, update_review_queue
 
 
 def _short_error(exc: BaseException, limit: int = 400) -> str:
@@ -126,10 +130,27 @@ def build_shapes(
     return exported
 
 
+def review_reasons(
+    *,
+    num_objects: int,
+    low_conf_objects: int,
+    mean_confidence: float | None,
+    low_conf: float,
+) -> list[str]:
+    """Human-readable reasons an image was sent to the review queue."""
+    reasons: list[str] = []
+    if low_conf_objects > 0:
+        reasons.append(f"low_conf_objects={low_conf_objects}/{num_objects}")
+    if mean_confidence is not None and mean_confidence < low_conf:
+        reasons.append("mean_confidence_below_low_conf")
+    return reasons
+
+
 def run_annotation(
     settings: Settings,
     *,
     model: Any | None = None,
+    sam_model: Any | None = None,
     progress: bool = True,
     echo: Callable[[str], None] = print,
 ) -> RunResult:
@@ -138,15 +159,30 @@ def run_annotation(
     * Existing JSON files are skipped (counted as ``skipped_existing``)
       unless ``settings.overwrite`` is true, so an interrupted run resumes
       safely.
+    * With ``settings.sam_model`` the YOLO boxes prompt SAM and every exported
+      shape is a polygon; otherwise detection models export rectangles and
+      segmentation models export their own polygons.
+    * Images flagged as low-confidence are copied into the persistent human
+      review queue (``settings.resolved_review_queue_path()``).
+    * With ``settings.gt_dir`` predictions are evaluated against LabelMe
+      ground truth (precision, recall, mask IoU, failed cases).
     * Corrupt / unreadable images are skipped, logged via ``echo``, and
-      recorded in the report.
-    * A failure on one image never aborts the batch.
+      recorded in the report. A failure on one image never aborts the batch.
     """
     image_dir, output_dir = settings.require_paths()
     if not image_dir.exists():
         raise FileNotFoundError(f"image folder does not exist: {image_dir}")
     if not image_dir.is_dir():
         raise NotADirectoryError(f"image path is not a folder: {image_dir}")
+    if settings.gt_dir is not None:
+        if not settings.gt_dir.exists():
+            raise FileNotFoundError(
+                f"ground-truth folder does not exist: {settings.gt_dir}"
+            )
+        if not settings.gt_dir.is_dir():
+            raise NotADirectoryError(
+                f"ground-truth path is not a folder: {settings.gt_dir}"
+            )
 
     images = discover_images(image_dir, recursive=settings.recursive)
     targets = plan_output_paths(
@@ -157,15 +193,22 @@ def run_annotation(
     if model is None:
         model = load_model(settings.model)
     task = model_task(model)
+    use_sam = settings.sam_model is not None
+    if use_sam and sam_model is None:
+        sam_model = load_sam(settings.sam_model)
+    shape_task = "segment" if use_sam else task
+    pipeline_name = "yolo_sam" if use_sam else "yolo"
 
     if not images:
         echo(f"[warn] no supported images found in {image_dir}")
 
     results: list[ImageResult] = []
+    candidates: list[ReviewCandidate] = []
+    cleared: list[str] = []
     work = [(image_path, targets[image_path]) for image_path in images]
     bar = tqdm(
         work,
-        desc=f"Annotating ({task})",
+        desc=f"Annotating ({pipeline_name}/{task})",
         unit="img",
         disable=not progress,
     )
@@ -214,9 +257,15 @@ def run_annotation(
                 classes=settings.classes,
                 class_map=settings.class_map,
             )
+            if use_sam and kept:
+                # SAM is prompted only with the boxes that survived filtering;
+                # its masks replace the box geometry with polygons.
+                kept = refine_with_sam(
+                    sam_model, loaded, kept, device=settings.device
+                )
             exported = build_shapes(
                 kept,
-                task=task,
+                task=shape_task,
                 image_width=loaded.width,
                 image_height=loaded.height,
                 simplify=settings.simplify,
@@ -257,7 +306,7 @@ def run_annotation(
             echo(f"[failed] {rel}: {message}")
             continue
 
-        # 4) Collect stats for the report.
+        # 4) Collect stats for the report and the review queue.
         confidences = [confidence for _, confidence in exported]
         class_counts = dict(Counter(shape.label for shape, _ in exported))
         mean_conf = sum(confidences) / len(confidences) if confidences else None
@@ -282,6 +331,37 @@ def run_annotation(
                 json_path=str(target),
             )
         )
+        if needs_review:
+            candidates.append(
+                ReviewCandidate(
+                    image=rel,
+                    json_path=Path(target).as_posix(),
+                    num_objects=len(exported),
+                    low_conf_objects=low_objects,
+                    mean_confidence=mean_conf,
+                    min_confidence=min_conf,
+                    objects=class_counts,
+                    reasons=tuple(
+                        review_reasons(
+                            num_objects=len(exported),
+                            low_conf_objects=low_objects,
+                            mean_confidence=mean_conf,
+                            low_conf=settings.low_conf,
+                        )
+                    ),
+                )
+            )
+        else:
+            cleared.append(rel)
+
+    # 5) Persistent human review queue for low-confidence images.
+    queue = update_review_queue(
+        settings.resolved_review_queue_path(),
+        image_dir=image_dir,
+        candidates=candidates,
+        cleared=cleared,
+        echo=echo,
+    )
 
     report_path = settings.resolved_report_path()
     run = RunResult(
@@ -291,6 +371,29 @@ def run_annotation(
         output_dir=output_dir,
         images_discovered=len(images),
         summary_path=summary_path_for(report_path),
+        pipeline=pipeline_name,
+        sam_model=settings.sam_model,
+        review_queue_dir=queue.queue_dir,
+        review_queue_pending=queue.pending,
+        review_queue_reviewed=queue.reviewed,
+        review_queue_total=queue.total,
     )
+
+    # 6) Optional evaluation against LabelMe ground truth.
+    if settings.gt_dir is not None:
+        predictions = {
+            image_path.relative_to(image_dir).as_posix(): targets[image_path]
+            for image_path in images
+        }
+        run.evaluation = evaluate_predictions(
+            image_dir=image_dir,
+            gt_dir=settings.gt_dir,
+            predictions=predictions,
+            results=results,
+            output_dir=output_dir,
+            iou_threshold=settings.eval_iou,
+            echo=echo,
+        )
+
     write_reports(run)
     return run

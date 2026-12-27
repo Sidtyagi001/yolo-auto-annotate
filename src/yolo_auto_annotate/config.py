@@ -9,13 +9,17 @@ from typing import Any, Mapping
 
 import yaml
 
+from .review_queue import REVIEW_QUEUE_DIRNAME
+
 DEFAULT_MODEL = "yolo26n.pt"
 DEFAULT_CONFIG_FILE = "config.yaml"
+DEFAULT_EVAL_IOU = 0.5
 
 _SETTING_NAMES = (
     "images",
     "output",
     "model",
+    "sam_model",
     "conf",
     "iou",
     "imgsz",
@@ -27,6 +31,9 @@ _SETTING_NAMES = (
     "simplify",
     "low_conf",
     "report",
+    "review_queue",
+    "gt_dir",
+    "eval_iou",
 )
 
 
@@ -35,13 +42,24 @@ class ConfigError(ValueError):
 
 
 def _coerce_optional_path(value: Any, name: str) -> Path | None:
-    if value is None or value == "":
+    if value is None:
         return None
     if isinstance(value, Path):
         return value
     if isinstance(value, str):
-        return Path(value)
+        text = value.strip()
+        return Path(text) if text else None
     raise ConfigError(f"{name} must be a path, got {type(value).__name__}")
+
+
+def _coerce_optional_string(value: Any, name: str) -> str | None:
+    """``None`` / blank -> ``None``; otherwise a stripped non-empty string."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"{name} must be a string or null, got {value!r}")
+    text = value.strip()
+    return text or None
 
 
 def _coerce_float(value: Any, name: str) -> float:
@@ -141,6 +159,11 @@ class Settings:
     simplify: float = 2.0
     low_conf: float = 0.5
     report: Path | None = None
+    # --- v2: YOLO + SAM, human review queue, evaluation --------------------
+    sam_model: str | None = None
+    review_queue: Path | None = None
+    gt_dir: Path | None = None
+    eval_iou: float = DEFAULT_EVAL_IOU
 
     def __post_init__(self) -> None:
         def put(name: str, value: Any) -> None:
@@ -153,6 +176,10 @@ class Settings:
         if not isinstance(self.model, str) or not self.model.strip():
             raise ConfigError(f"model must be a non-empty weights path/name, got {self.model!r}")
         put("model", self.model.strip())
+        put("sam_model", _coerce_optional_string(self.sam_model, "sam_model"))
+        put("review_queue", _coerce_optional_path(self.review_queue, "review_queue"))
+        put("gt_dir", _coerce_optional_path(self.gt_dir, "gt_dir"))
+        put("eval_iou", _coerce_float(self.eval_iou, "eval_iou"))
 
         put("conf", _coerce_float(self.conf, "conf"))
         put("iou", _coerce_float(self.iou, "iou"))
@@ -180,6 +207,13 @@ class Settings:
                 f"low_conf ({self.low_conf}) must be greater than conf ({self.conf}) so that "
                 "low-confidence images can be flagged; raise --low-conf / low_conf accordingly"
             )
+        if not 0.0 < self.eval_iou <= 1.0:
+            raise ConfigError(f"eval_iou must be greater than 0 and at most 1, got {self.eval_iou}")
+
+    @property
+    def pipeline_name(self) -> str:
+        """``"yolo_sam"`` when SAM refinement is enabled, otherwise ``"yolo"``."""
+        return "yolo_sam" if self.sam_model else "yolo"
 
     def require_paths(self) -> tuple[Path, Path]:
         """Return ``(images, output)`` or raise if either is missing."""
@@ -192,6 +226,16 @@ class Settings:
     def resolved_report_path(self) -> Path:
         _, output = self.require_paths()
         return self.report if self.report is not None else output / "report.csv"
+
+    def resolved_review_queue_path(self) -> Path:
+        """Explicit ``review_queue`` or ``<output>/review_queue``."""
+        if self.review_queue is not None:
+            return self.review_queue
+        if self.output is None:
+            raise ConfigError(
+                "an output folder (or a review_queue path) is required to locate the review queue"
+            )
+        return self.output / REVIEW_QUEUE_DIRNAME
 
 
 def _load_yaml_mapping(path: str | Path, label: str) -> Any:

@@ -1,6 +1,6 @@
-"""Ultralytics YOLO wrapper.
+"""Ultralytics YOLO / SAM wrapper.
 
-This module is the only place that talks to the model. It converts
+This module is the only place that talks to the models. It converts
 Ultralytics results into plain :class:`Detection` objects so the rest of
 the pipeline (and its tests) can work with lightweight fakes.
 """
@@ -73,6 +73,30 @@ def load_model(model: str) -> Any:
         raise ModelLoadError(f"could not load YOLO model {model!r}: {exc}") from exc
     model_task(yolo)  # reject classification/pose/obb/... models early
     return yolo
+
+
+def load_sam(model: str) -> Any:
+    """Load Segment Anything weights with Ultralytics (``SAM``).
+
+    Accepts SAM, SAM 2 / 2.1, MobileSAM, ... weights supported by
+    ``ultralytics.SAM`` (e.g. ``sam_b.pt``, ``sam2.1_t.pt``, ``mobile_sam.pt``).
+    """
+    try:
+        from ultralytics import SAM
+    except ImportError as exc:  # pragma: no cover - depends on environment
+        raise ModelLoadError(
+            "ultralytics is not installed; run: pip install -r requirements.txt"
+        ) from exc
+    try:
+        sam = SAM(model)
+    except Exception as exc:
+        raise ModelLoadError(f"could not load SAM model {model!r}: {exc}") from exc
+    task = getattr(sam, "task", None)
+    if task != "segment":
+        raise ModelLoadError(
+            f"SAM model {model!r} reported unsupported task {task!r}; expected 'segment'"
+        )
+    return sam
 
 
 def detections_from_result(result: Any, *, task: str) -> list[Detection]:
@@ -154,6 +178,107 @@ def predict(
     if not results:
         return []
     return detections_from_result(results[0], task=task)
+
+
+def _clip_box(
+    box: tuple[float, float, float, float], width: int, height: int
+) -> tuple[float, float, float, float] | None:
+    """Clip ``xyxy`` to the image; ``None`` if no visible area remains."""
+    x1, y1, x2, y2 = box
+    left, right = sorted((float(x1), float(x2)))
+    top, bottom = sorted((float(y1), float(y2)))
+    left = min(max(left, 0.0), float(width))
+    right = min(max(right, 0.0), float(width))
+    top = min(max(top, 0.0), float(height))
+    bottom = min(max(bottom, 0.0), float(height))
+    if right <= left or bottom <= top:
+        return None
+    return (left, top, right, bottom)
+
+
+def polygons_from_sam_result(result: Any) -> list[tuple[tuple[float, float], ...] | None]:
+    """Extract ``masks.xy`` polygons from one Ultralytics SAM result."""
+    masks = getattr(result, "masks", None)
+    if masks is None:
+        return []
+    raw_polygons = _as_list(getattr(masks, "xy", None))
+    polygons: list[tuple[tuple[float, float], ...] | None] = []
+    for raw in raw_polygons:
+        if raw is None:
+            polygons.append(None)
+            continue
+        points: list[tuple[float, float]] = []
+        for point in _as_list(raw):
+            if point is None or len(point) < 2:
+                continue
+            points.append((float(point[0]), float(point[1])))
+        polygons.append(tuple(points))
+    return polygons
+
+
+def refine_with_sam(
+    sam_model: Any,
+    image: LoadedImage,
+    detections: Sequence[Detection],
+    *,
+    device: str | None = None,
+) -> list[Detection]:
+    """Segment each detection with SAM, prompted by the YOLO box.
+
+    Returns one :class:`Detection` per prompted detection with the same
+    label, confidence and box, and the SAM mask outline as ``polygon`` (in
+    original-image pixel coordinates). Detections without a usable box are
+    skipped because SAM cannot be prompted for them.
+    """
+    prompts: list[list[float]] = []
+    prompted: list[Detection] = []
+    for detection in detections:
+        if detection.box is None:
+            continue
+        clipped = _clip_box(detection.box, image.width, image.height)
+        if clipped is None:
+            continue
+        prompted.append(detection)
+        prompts.append([float(value) for value in clipped])
+
+    if not prompts:
+        return []
+
+    kwargs: dict[str, Any] = {
+        "source": image.rgb,
+        "bboxes": prompts,
+        "verbose": False,
+    }
+    if device:
+        kwargs["device"] = device
+    try:
+        results = sam_model.predict(**kwargs)
+        results = list(results) if results is not None else []
+    except Exception as exc:
+        raise InferenceError(
+            f"SAM inference failed ({type(exc).__name__}: {exc})"
+        ) from exc
+
+    if not results:
+        raise InferenceError("SAM returned no results for the box prompts")
+    polygons = polygons_from_sam_result(results[0])
+    if len(polygons) != len(prompts):
+        raise InferenceError(
+            f"SAM returned {len(polygons)} mask(s) for {len(prompts)} box prompt(s)"
+        )
+
+    refined: list[Detection] = []
+    for detection, polygon in zip(prompted, polygons):
+        refined.append(
+            Detection(
+                label=detection.label,
+                confidence=detection.confidence,
+                box=detection.box,
+                polygon=polygon,
+                source_label=detection.source_label,
+            )
+        )
+    return refined
 
 
 def filter_and_rename(
