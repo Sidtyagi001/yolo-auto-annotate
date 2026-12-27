@@ -111,26 +111,15 @@ It is built for computer-vision teams who want to bootstrap a LabelMe dataset qu
 
 ## Pipeline
 
-```mermaid
-flowchart TD
-    A["Input image folder"] --> B["YOLO detection<br/>boxes, labels, confidences"]
-    B --> C["Class filter and rename<br/>--classes / --class-map"]
-    C -->|"SAM enabled"| D["SAM box prompts<br/>--sam-model sam2.1_t.pt"]
-    D --> E["Mask contour →<br/>simplified polygon"]
-    C -->|"SAM disabled"| F["Rectangle (detect)<br/>or model polygon (segment)"]
-    E --> G["LabelMe JSON<br/>+ report.csv / report_summary.csv"]
-    F --> G
-    G --> H{"Low confidence?"}
-    H -->|"yes"| I["review_queue/<br/>queue.csv, queue.json, images/, annotations/"]
-    H -->|"no"| J["Ready to open in LabelMe"]
-    G --> K{"--gt-dir set?"}
-    K -->|"yes"| L["evaluation/<br/>metrics.json, per-class, failed_cases.csv"]
-```
+![Pipeline diagram: input images → YOLO detection → class filter and rename → SAM prompts and simplified polygon (or rectangle / model polygon without SAM) → LabelMe JSON + CSV reports → review_queue/, evaluation/ and LabelMe](docs/images/pipeline.png)
 
-Low-confidence images are flagged when any exported object has confidence
-below `low_conf` **or** the image's mean confidence is below `low_conf` (images
-with zero objects are never flagged). Class filtering happens **before** SAM,
-so filtered-out boxes never prompt SAM.
+- **Always:** one LabelMe JSON per image plus `report.csv` and `report_summary.csv` in `<output>/`.
+- **SAM enabled (`--sam-model ...`)** — every kept YOLO box prompts SAM in one call per image; the mask contour becomes a simplified polygon. **SAM disabled (`--sam-model ""`)** — detection models export rectangles and `*-seg.pt` models export their own polygons.
+- **Low-confidence images** — any object below `low_conf` **or** a mean confidence below `low_conf` sends a copy of the image and JSON to `<output>/review_queue/` (images with zero objects are never flagged).
+- **Ground truth** — with `--gt-dir`, predictions are scored in `<output>/evaluation/` (`metrics.json`, per-class / per-image CSVs, `failed_cases.csv`).
+- **Always ready** — open `<output>` (or the queue's `annotations/` folder) directly in LabelMe.
+
+Class filtering happens **before** SAM, so filtered-out boxes never prompt SAM.
 
 ---
 
