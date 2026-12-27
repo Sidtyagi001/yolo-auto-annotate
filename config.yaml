@@ -1,0 +1,28 @@
+# YOLO Auto-Annotation Tool configuration.
+# CLI flags override values in this file.
+# Run from the project root (or pass --config PATH).
+
+# --- Inputs / outputs -------------------------------------------------------
+images: datasets/images          # folder of input images
+output: outputs/annotations      # folder for LabelMe JSON files + reports
+recursive: false                 # also scan sub-folders (mirrors folders under output)
+report: null                     # per-image CSV path (default: <output>/report.csv)
+
+# --- Model / inference ------------------------------------------------------
+model: yolo26n.pt                # detection -> rectangles; use e.g. yolo26n-seg.pt for polygons
+conf: 0.25                       # minimum detection confidence (0-1)
+iou: 0.7                         # NMS IoU threshold (0-1)
+imgsz: 640                       # inference image size
+device: null                     # null/auto = Ultralytics default; or cpu, 0, cuda:0, mps
+
+# --- Classes ----------------------------------------------------------------
+classes: null                    # e.g. [person, car] to keep only these model classes (null = all)
+class_map: {}                    # rename model classes: {model class name: LabelMe label}
+# class_map:
+#   person: pedestrian
+#   car: vehicle
+
+# --- Review / export --------------------------------------------------------
+overwrite: false                 # true = replace existing JSON files (default: never overwrite)
+simplify: 2.0                    # polygon simplification tolerance in pixels (0 = off)
+low_conf: 0.5                    # objects below this confidence flag the image for review first

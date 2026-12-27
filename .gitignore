@@ -1,0 +1,47 @@
+# Datasets and raw images (never commit user data)
+datasets/
+data/
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+*.webp
+# ...but keep the tiny public test samples
+!samples/images/*.jpg
+!samples/images/*.png
+
+# Model weights
+*.pt
+*.pth
+*.onnx
+*.engine
+*.torchscript
+*.tflite
+
+# Outputs
+outputs/
+runs/
+report*.csv
+*.log
+*.zip
+auto_annotate_work/
+*.executed.ipynb
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

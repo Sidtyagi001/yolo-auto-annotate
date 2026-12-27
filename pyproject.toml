@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yolo-auto-annotate"
+version = "0.1.0"
+description = "Run YOLO inference on an image folder and export LabelMe JSON pre-annotations for human review."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "ultralytics>=8.4.0",
+    "Pillow>=10.0",
+    "PyYAML>=6.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+notebook = ["matplotlib>=3.7", "nbclient>=0.9", "nbformat>=5.9", "ipykernel>=6.0"]
+
+[project.scripts]
+yolo-auto-annotate = "yolo_auto_annotate.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = '-q -m "not integration"'
+markers = [
+    "integration: needs real YOLO weights (may download them) and runs real inference",
+]
