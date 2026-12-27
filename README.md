@@ -1,58 +1,130 @@
-# YOLO + Segment Anything Auto-Annotation Tool (v2)
+<h1 align="center">yolo-auto-annotate</h1>
 
-Run Ultralytics **YOLO** on a folder of images, refine every detection with
-**Segment Anything (SAM)** and export **LabelMe JSON polygon annotations** for
-human review — from the command line, from Python, or end-to-end in Google
-Colab.
+<p align="center">
+  <strong>YOLO + Segment Anything (SAM) auto-annotation → LabelMe JSON polygons, human review queue &amp; ground-truth evaluation — CLI, Python API and Google Colab.</strong>
+</p>
 
-**What's new in v2**
+<p align="center">
+  <a href="#testing"><img alt="306 tests passing" src="https://img.shields.io/badge/tests-306%20passing-brightgreen?style=flat-square"></a>
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
+  <img alt="Version 0.2.0" src="https://img.shields.io/badge/version-0.2.0-4F46E5?style=flat-square">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-22C55E?style=flat-square"></a>
+  <a href="https://github.com/Sidtyagi001/yolo-auto-annotate/issues"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-EC4899?style=flat-square"></a>
+</p>
 
-- **YOLO + SAM pipeline:** each YOLO detection box prompts SAM; the resulting
-  mask contour becomes a LabelMe **polygon**, simplified with a configurable
-  pixel tolerance. Labels, confidences and boxes from YOLO are preserved.
-- **Human review queue:** images with any object below `low_conf` (or a low
-  mean confidence) are copied with their JSON into a persistent queue folder
-  (`queue.csv`, `queue.json`, `images/`, `annotations/`) that a reviewer opens
-  directly in LabelMe. Entries can be marked `reviewed`.
-- **Evaluation against ground truth:** point `--gt-dir` at a folder of LabelMe
-  JSONs to get **precision, recall, F1, mask IoU** and a **failed-cases**
-  report (`evaluation/`).
+<p align="center">
+  <img alt="LabelMe JSON 5.8.1" src="https://img.shields.io/badge/LabelMe%20JSON-5.8.1-F97316?style=flat-square">
+  <a href="https://github.com/ultralytics/ultralytics"><img alt="Ultralytics YOLO26" src="https://img.shields.io/badge/Ultralytics-YOLO26-0F172A?style=flat-square"></a>
+  <img alt="Segment Anything SAM 2.1" src="https://img.shields.io/badge/Segment%20Anything-SAM%202.1-7C3AED?style=flat-square">
+  <a href="https://colab.research.google.com/github/Sidtyagi001/yolo-auto-annotate/blob/main/notebooks/auto_annotate.ipynb"><img alt="Google Colab T4 verified" src="https://img.shields.io/badge/Colab-T4%20verified-F9AB00?style=flat-square&amp;logo=googlecolab&amp;logoColor=white"></a>
+</p>
 
-Everything from v1 still works (and is the fallback when SAM is disabled):
+<p align="center">
+  <img src="docs/images/annotated-preview.jpg" alt="yolo-auto-annotate output preview: YOLO + SAM polygons drawn on five sample photos (bus, dog, eagle, zidane, horses), with low-confidence images flagged for human review" width="100%">
+</p>
 
-- **YOLO only (`--sam-model ""` or `sam_model: null`):** detection models
-  (`yolo26n.pt`) export LabelMe **rectangles**; instance-segmentation models
-  (`yolo26n-seg.pt`) export their own **polygons**.
-- **Safe by default:** existing JSON files are never overwritten unless asked,
-  so re-running the same command resumes an interrupted run. Corrupt images are
-  skipped and logged instead of stopping the batch.
-- **EXIF-aware:** orientation is applied before inference, so boxes/polygons
-  line up with how LabelMe displays (and auto-rotates) the photo.
-- **CSV reports:** per-image + summary CSV with per-class counts and the
-  low-confidence images to review first.
+<p align="center">
+  <sub>Real default run on the 5 bundled samples — <code>yolo26n.pt</code> + <code>sam2.1_t.pt</code> → 19 LabelMe polygons, 2 images flagged for human review. Shapes are drawn directly from the exported JSON files.</sub>
+</p>
+
+<p align="center">
+  <a href="https://colab.research.google.com/github/Sidtyagi001/yolo-auto-annotate/blob/main/notebooks/auto_annotate.ipynb"><img alt="Open yolo-auto-annotate in Google Colab" src="https://colab.research.google.com/assets/colab-badge.svg" height="32"></a>
+</p>
+
+## What is yolo-auto-annotate?
+
+**yolo-auto-annotate** is an open-source Python tool that automatically pre-annotates image datasets for [LabelMe](https://github.com/wkentaro/labelme). It runs [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) (detection or instance segmentation) on a folder of images, optionally refines every detected box with [Segment Anything (SAM 2)](https://github.com/facebookresearch/sam2) to produce pixel-accurate **polygon** masks, and writes **LabelMe-compatible JSON** annotations. Low-confidence images are routed to a persistent **human review queue**, and any run can be scored against ground-truth LabelMe files with **precision, recall, F1, mask IoU and a failed-cases report**.
+
+It is built for computer-vision teams who want to bootstrap a LabelMe dataset quickly: annotate a folder in one command (or one Colab notebook), review only the uncertain images, measure quality against ground truth, and export LabelMe JSON that opens directly in the LabelMe desktop app. No annotation-format code required.
+
+### Key facts
+
+| | |
+|---|---|
+| **Input** | Folder of images — `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tif`, `.tiff`, `.webp` (optional `--recursive`) |
+| **Output** | LabelMe JSON v5.8.1 (`polygon` or `rectangle`), `report.csv`, `report_summary.csv`, `review_queue/`, optional `evaluation/` |
+| **Models** | YOLO detection (`yolo26n.pt` → rectangles without SAM) or segmentation (`yolo26n-seg.pt` → polygons); SAM 2.1 / SAM / MobileSAM (`sam2.1_t.pt`) box-prompt refinement |
+| **Human in the loop** | Persistent review queue for low-confidence images with LabelMe-ready copies and `--mark-reviewed` sign-off |
+| **Evaluation** | Precision, recall, F1, mask IoU, mask IoU over GT; per-image, per-class and failed-case CSV/JSON reports |
+| **Interfaces** | Command line, Python API, self-contained Google Colab / Jupyter notebook |
+| **Verified** | 306 unit tests, 8 real-weight integration tests, real CPU run, Google Colab **T4 GPU** run (5 images in 14.4 s), LabelMe package 6.3.1 + desktop app 5.4.1 |
+| **Requirements** | Python 3.10+; CPU, CUDA GPU or Apple MPS (GPU strongly recommended for SAM) |
+| **License** | [MIT](LICENSE) |
+
+## Key features
+
+- **YOLO + SAM polygon pipeline** — every kept YOLO detection box prompts SAM in one call per image; the mask contour becomes a LabelMe **polygon** simplified with a configurable pixel tolerance. Labels, confidences and boxes stay YOLO's. Without SAM, detection models export **rectangles** and `*-seg.pt` models export their own polygons.
+- **Human review queue** — images with any object below `low_conf` (or a mean confidence below `low_conf`) are copied into `<output>/review_queue/` together with their JSON, ranked by confidence, and reopened/cleared automatically as predictions change. `--mark-reviewed` records a reviewer's sign-off that survives resume runs.
+- **Evaluation against ground truth** — point `--gt-dir` at LabelMe ground-truth JSONs to get **precision, recall, F1, mask IoU** (matched pairs and over all GT), per-image / per-class CSVs and a **failed-cases** report (`false_positive`, `false_negative`, `missing_prediction`, `size_mismatch`, …).
+- **LabelMe-native output** — JSON keys/order match LabelMe 5.8.1, coordinates are pixels in the EXIF-rotated image, `imagePath` is relative to the JSON folder, and geometry is clipped to image bounds. Generated files were loaded with the official LabelMe package (6.3.1) and opened in the LabelMe desktop app.
+- **Safe, resumable batch runs** — existing JSON files are never overwritten unless `--overwrite` is passed; JSON, CSV, zip, queue and evaluation files are written atomically; corrupt images are skipped and logged; a failed image does not stop the batch; Ctrl+C keeps finished JSONs.
+- **Class filtering and renaming** — keep only chosen classes (`--classes`), rename labels for LabelMe (`--class-map person: pedestrian`), applied *before* SAM so filtered-out boxes never prompt SAM.
+- **One-click Google Colab notebook** — [`notebooks/auto_annotate.ipynb`](notebooks/auto_annotate.ipynb) bundles the package source, exposes form settings, previews the **exported JSON** over the images, prints review-queue / evaluation summaries and builds a zip with `annotations/`, `images/`, `review_queue/` and `evaluation/`.
+- **CLI, Python API and helpers** — `yolo-auto-annotate ...`, `run_annotation(Settings(...))`, plus `evaluate_predictions`, `mark_reviewed`, `load_queue` and `build_review_zip`.
+
+> **v2 (0.2.0)** adds the YOLO + SAM polygon pipeline, the persistent human review queue and ground-truth evaluation. The complete v1 YOLO-only pipeline is still available (`--sam-model ""`), so v1 workflows keep working unchanged.
+
+## Screenshots
+
+**LabelMe desktop** — a generated `bus.json` opened in the LabelMe desktop app (5.4.1): 5 polygons (1 `bus` + 4 `person`), numbered vertices and label list intact.
+
+![LabelMe desktop app showing bus.json with bus and person polygons, numbered vertices, Label List and Polygon Labels](docs/images/labelme-desktop.png)
+
+**CLI output** — real end-of-run summary of the default local CPU run (`yolo26n.pt` + `sam2.1_t.pt` on the 5 samples):
+
+![Terminal card with the real CLI summary: 5 processed, 19 objects, 2 images queued for review, YOLO + SAM pipeline](docs/images/cli-output.png)
+
+**Google Colab (T4 GPU, default settings)** — the self-contained notebook run top to bottom with **Runtime ▸ Run all** and untouched defaults (`SAM_MODEL="sam2.1_t.pt"`, `DEVICE=""`):
+
+![Google Colab run cell output: downloads yolo26n.pt and sam2.1_t.pt, annotates 5/5 images in 14.4 s, 19 objects, 2 queued for review](docs/images/colab-run.png)
+
+![Google Colab preview cell: polygons from the exported LabelMe JSON drawn over bus.jpg (5 shapes), dog.jpg (4 shapes) and eagle.jpg (1 shape)](docs/images/colab-preview.png)
+
+## Table of contents
+
+- [What is yolo-auto-annotate?](#what-is-yolo-auto-annotate)
+- [Key facts](#key-facts)
+- [Key features](#key-features)
+- [Screenshots](#screenshots)
+- [Pipeline](#pipeline)
+- [Quick start (local)](#quick-start-local)
+- [Notebook: Google Colab (or local Jupyter)](#notebook-google-colab-or-local-jupyter)
+- [CLI reference](#cli-reference)
+- [Configuration file](#configuration-file)
+- [What gets written](#what-gets-written)
+  - [LabelMe JSON (one per image)](#labelme-json-one-per-image)
+  - [CSV reports](#csv-reports)
+  - [Human review queue](#human-review-queue)
+  - [Evaluation against ground truth](#evaluation-against-ground-truth)
+- [Behaviour details](#behaviour-details)
+- [Python API](#python-api)
+- [Project layout](#project-layout)
+- [Testing](#testing)
+  - [What has been run and verified (v2, 0.2.0)](#what-has-been-run-and-verified-v2-020)
+- [FAQ](#faq)
+- [Notes and limitations](#notes-and-limitations)
+- [Contributing](#contributing)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
 
 ---
 
 ## Pipeline
 
-```
-images ──► YOLO (boxes + labels + confidences)
-              │
-              ├─ class filter (CLASSES) ─► class rename (CLASS_MAP)
-              │
-              ├─ SAM_MODEL set ──► SAM prompted with each kept box ──► masks
-              │                         └─► mask contour ─► simplified polygon
-              │
-              └─ SAM_MODEL empty ──► detect: rectangle   |   segment: model polygon
-                                          │
-                                          ▼
-                         LabelMe JSON (one per image) + report.csv
-                                          │
-              ┌───────────────────────────┼──────────────────────────────┐
-              ▼                           ▼                              ▼
-   low-confidence images        GT_DIR set (LabelMe GT)          everything else
-   ─► review_queue/             ─► evaluation/                   stays in <output>/
-      (persistent, human)          metrics, per-class, failed
+```mermaid
+flowchart TD
+    A["Input image folder"] --> B["YOLO detection<br/>boxes, labels, confidences"]
+    B --> C["Class filter and rename<br/>--classes / --class-map"]
+    C -->|"SAM enabled"| D["SAM box prompts<br/>--sam-model sam2.1_t.pt"]
+    D --> E["Mask contour →<br/>simplified polygon"]
+    C -->|"SAM disabled"| F["Rectangle (detect)<br/>or model polygon (segment)"]
+    E --> G["LabelMe JSON<br/>+ report.csv / report_summary.csv"]
+    F --> G
+    G --> H{"Low confidence?"}
+    H -->|"yes"| I["review_queue/<br/>queue.csv, queue.json, images/, annotations/"]
+    H -->|"no"| J["Ready to open in LabelMe"]
+    G --> K{"--gt-dir set?"}
+    K -->|"yes"| L["evaluation/<br/>metrics.json, per-class, failed_cases.csv"]
 ```
 
 Low-confidence images are flagged when any exported object has confidence
@@ -148,13 +220,18 @@ notebook produces.
 
 ## Notebook: Google Colab (or local Jupyter)
 
+<p>
+  <a href="https://colab.research.google.com/github/Sidtyagi001/yolo-auto-annotate/blob/main/notebooks/auto_annotate.ipynb"><img alt="Open notebooks/auto_annotate.ipynb in Google Colab" src="https://colab.research.google.com/assets/colab-badge.svg"></a>
+</p>
+
 [`notebooks/auto_annotate.ipynb`](notebooks/auto_annotate.ipynb) is a
 self-contained notebook: the package source is bundled inside the `.ipynb`, so
 uploading that single file to Colab is enough — no `pip install` of this
 project, no repo checkout.
 
-1. Open <https://colab.research.google.com> → **File ▸ Upload notebook** →
-   choose `notebooks/auto_annotate.ipynb`.
+1. Click the **Open in Colab** badge above, or open
+   <https://colab.research.google.com> → **File ▸ Upload notebook** → choose
+   `notebooks/auto_annotate.ipynb`.
 2. For SAM on the samples, pick a GPU runtime: **Runtime ▸ Change runtime
    type ▸ T4 GPU** (CPU works but each image takes about a minute).
 3. Run the cells top to bottom, or just **Runtime ▸ Run all**.
@@ -763,8 +840,11 @@ written atomically.
 ```
 yolo-auto-annotate/
 ├── config.yaml                   # documented default settings (v2: sam_model: sam2.1_t.pt)
+├── LICENSE                       # MIT
 ├── pyproject.toml                # packaging, console script, pytest config
 ├── requirements.txt
+├── docs/
+│   └── images/                   # README screenshots (real run, LabelMe, Colab, CLI)
 ├── notebooks/
 │   └── auto_annotate.ipynb       # generated, self-contained Colab/Jupyter notebook
 ├── scripts/
@@ -839,6 +919,10 @@ so the plain run stays fast and offline.
 - **LabelMe compatibility (v2 polygons):** the official `labelme` package
   (6.3.1) loaded all 7 generated v2 JSON files (5 annotations + 2 queued
   copies): every shape a polygon with labels, every referenced image resolved.
+  The LabelMe **desktop app (5.4.1)** was also opened on
+  `outputs/local_v2_sam/bus.json` (screenshot above): it displayed the 1 `bus`
+  + 4 `person` polygons with their vertices, the Label List and the Polygon
+  Labels list.
 - **Notebook executed locally** with `nbconvert --execute` (0 error outputs):
   a copy of the generated notebook with `SAM_MODEL=""` and `GT_DIR` pointing at
   a subset of the SAM run's outputs (to exercise the evaluation path without a
@@ -865,9 +949,13 @@ so the plain run stays fast and offline.
   counts `{pending: 2, reviewed: 0, total: 2}`, and LabelMe 6.3.1 loaded all 7.
   The saved Drive notebook reopened with every cell output and preview image
   intact.
-- **Not automated:** visually checking the shapes inside the LabelMe desktop
-  GUI — open `outputs/local_v2_sam`, `outputs/local_v2_sam/review_queue/annotations`
-  or the extracted zip with LabelMe to do that.
+- **Not manually inspected:** the remaining generated JSONs (`dog.json`,
+  `eagle.json`, `horses.json`, `zidane.json`, the queue copies and the extracted
+  zip copy) were loaded with the official LabelMe package but were not each
+  opened by hand in the desktop app; only `bus.json` was visually checked
+  there. The generated `colab-run.png` / `colab-preview.png` screenshots come
+  from the executed Drive notebook (before the notebook was copied into the
+  public repo); the CLI card comes from the real local CPU run.
 
 ---
 
@@ -914,5 +1002,94 @@ so the plain run stays fast and offline.
 - **Review queue is keyed by the image's relative path** under `images`.
   Changing `images` or `--recursive` changes the keys; old entries stay until
   replaced/cleared for the same key.
-- **Windows / Linux / macOS:** paths are handled with `pathlib`; JSON always
-  uses `/` in `imagePath`.
+- **Windows / Linux / macOS:** developed and tested on Windows with Python
+  3.11; paths are handled with `pathlib` and JSON always uses `/` in
+  `imagePath`, so Linux and macOS are expected to work but are not covered by
+  the test runs yet.
+
+---
+
+## FAQ
+
+### What does yolo-auto-annotate do?
+yolo-auto-annotate turns a folder of images into LabelMe-ready pre-annotations. Ultralytics YOLO detects objects, Segment Anything (SAM) turns each kept detection box into a polygon mask, and the result is written as LabelMe JSON (v5.8.1) together with CSV reports, a human review queue for low-confidence images, and optional precision / recall / mask IoU evaluation against ground truth. It runs from the CLI, from Python, or as a self-contained Google Colab notebook.
+
+### Is it free and open source?
+Yes. The project is released under the [MIT License](LICENSE). The model weights it uses are downloaded separately from their upstream projects and keep their own licenses — Ultralytics YOLO is AGPL-3.0 (commercial licenses are available from Ultralytics) and SAM 2 is Apache-2.0. Review those licenses before commercial use.
+
+### Do I need a GPU to run it?
+No, but a GPU helps a lot when SAM is enabled. SAM runs at 1024 px and took roughly a minute per image on CPU in our tests; a free Google Colab **T4 GPU** annotated the 5 sample images in 14.4 s. On CPU-only machines, use YOLO without SAM (`--sam-model ""`) for a much faster run. On a local NVIDIA GPU pass `--device 0` (or `cuda:0`); on Apple Silicon pass `--device mps`.
+
+### Can I use YOLO without SAM?
+Yes. Set `--sam-model ""` (or `sam_model: null` in `config.yaml`, or `SAM_MODEL = ""` in the notebook). Detection models such as `yolo26n.pt` then export LabelMe rectangles, and instance-segmentation models such as `yolo26n-seg.pt` export their own polygons. Everything else — review queue, reports, evaluation — works the same way.
+
+### Which models are supported?
+- YOLO **detect** weights (`yolo26n.pt`, `yolo26s.pt`, custom `best.pt`, …) — rectangles, or polygon masks when refined by SAM.
+- YOLO **segment** weights (`yolo26n-seg.pt`, …) — polygons, optionally refined by SAM.
+- **SAM** weights via Ultralytics (`sam2.1_t.pt` shipped default, `sam2.1_s.pt`, `sam2.1_b.pt`, `sam2.1_l.pt`, `sam_b.pt`, `mobile_sam.pt`, or a custom path).
+
+Classification, pose, OBB and tracking models are rejected with a clear error. Weights are downloaded on first use, or pass a local `.pt` path.
+
+### Which LabelMe format is exported?
+LabelMe JSON **version 5.8.1** with `rectangle` (2 points) or `polygon` (3+ points) shapes, keys in LabelMe's own order, `imageData: null`, pixel coordinates in the EXIF-rotated image, and `imagePath` relative to the JSON file. Generated files were loaded with the official `labelme` 6.3.1 package and opened in the LabelMe desktop app.
+
+### How does the human review queue work?
+An image is queued when any exported object has confidence below `low_conf` **or** its mean confidence is below `low_conf`. Queued images are copied with their LabelMe JSON into `<output>/review_queue/` (or `--queue DIR`): `queue.csv`, `queue.json`, `images/` and `annotations/`. JSON copies point at the queue's own `images/` folder, so `labelme <queue>/annotations` works on its own. Pending entries are ranked by lowest mean confidence; `--mark-reviewed <image>` (or `mark_reviewed()` in Python) records sign-off, and regenerating an image that is still low-confidence reopens it as `pending`.
+
+### How do I evaluate accuracy against my own annotations?
+Put LabelMe JSON ground-truth files in a folder that mirrors the image folder layout (`images/sub/a.jpg` → `<gt_dir>/sub/a.json`) and pass `--gt-dir path/to/gt` (or set `GT_DIR` in the notebook). The run writes `<output>/evaluation/` with `metrics.json`, `per_image.csv`, `per_class.csv` and `failed_cases.csv`: **precision, recall, F1, mask IoU** over matched pairs, **mask IoU over all GT**, and every false positive, false negative, missing prediction, corrupt/failed image, size mismatch and unsupported shape. Matching is one-to-one, same-label, greedy by mask IoU ≥ `--eval-iou` (default 0.5).
+
+### Does it upload my images anywhere?
+No. Inference, export, queue and evaluation all run locally on your machine (or inside your own Colab runtime). The only network access is downloading model weights and the 5 public sample images on first use. Nothing is sent to us or any annotation service.
+
+### Will it overwrite my existing annotations?
+No. Existing LabelMe JSON files are skipped unless you pass `--overwrite`, which also makes rerunning the same command a safe resume after Ctrl+C. Corrupt images are skipped and logged, and a per-image failure does not stop the batch. Note that `report.csv` / `report_summary.csv` describe the current run and are rewritten each time.
+
+### Can I run it in Google Colab without installing anything locally?
+Yes. The notebook is self-contained (the package source is bundled inside the `.ipynb`). Click the **Open in Colab** badge above, pick **Runtime ▸ Change runtime type ▸ T4 GPU**, and use **Runtime ▸ Run all**; default settings annotate the 5 bundled samples, preview the exported JSON, and build a downloadable zip. This exact flow was verified on a T4 GPU: 5 images in 14.4 s, 19 polygons, 2 images queued.
+
+### Can I filter classes or rename labels for LabelMe?
+Yes. `--classes person,car` keeps only those model class names; `--class-map classes.yaml` (or inline `person: pedestrian, car: vehicle`) renames labels in the exported JSON. Filtering happens before SAM, so removed boxes never prompt SAM. In the notebook use the `CLASSES` and `CLASS_MAP` form fields.
+
+### How do I open the results in LabelMe?
+```bash
+pip install labelme
+labelme outputs/annotations                              # all annotations
+labelme outputs/annotations/review_queue/annotations     # queued images only
+```
+The review zip adds `annotations/` and `images/` at matching relative paths and rewrites `imagePath` to `../images/<file>` **in the zip copies only**, so it opens in LabelMe after extraction anywhere. The JSON files in your output folder are untouched.
+
+### Which Python versions and operating systems are supported?
+Python **3.10+**. Development and all test runs happened on Windows with Python 3.11. The code uses `pathlib` and writes `/` in `imagePath`, so Linux and macOS are expected to work but were not covered by the test runs yet.
+
+### How do I regenerate the notebook after changing the source?
+The notebook embeds a deterministic zip of `src/yolo_auto_annotate/*.py`. After editing the package run `python scripts/build_notebook.py`, then `python -m pytest tests/test_notebook.py` (it fails if the notebook is stale).
+
+---
+
+## Contributing
+
+Issues and pull requests are welcome in the [GitHub repository](https://github.com/Sidtyagi001/yolo-auto-annotate).
+
+1. Fork the repo and create a feature branch.
+2. Install in editable mode: `pip install -r requirements.txt` and `pip install -e .`.
+3. Add or update tests under `tests/` (unit tests use fake YOLO/SAM models and need no network).
+4. Run `python -m pytest` and, if you changed the package source, `python scripts/build_notebook.py`.
+5. Open a pull request describing what changed and how you tested it. Please never attach private images or datasets.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE) © 2026 Siddharth Tyagi and yolo-auto-annotate contributors.
+
+The models this tool downloads remain under their own licenses: [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) is AGPL-3.0 (commercial licenses are available from Ultralytics), and [SAM 2](https://github.com/facebookresearch/sam2) is Apache-2.0. The five sample photos are from the public Ultralytics and Darknet repositories (see [`samples/README.md`](samples/README.md)).
+
+---
+
+## Acknowledgements
+
+- [LabelMe](https://github.com/wkentaro/labelme) by Kentaro Wada — the annotation format and desktop review tool this project targets.
+- [Ultralytics](https://github.com/ultralytics/ultralytics) — YOLO models and the `ultralytics` package (YOLO + SAM inference).
+- [Segment Anything 2](https://github.com/facebookresearch/sam2) (Meta AI) — promptable segmentation models used via Ultralytics.
+- [Google Colab](https://colab.research.google.com/) — free T4 GPU runtime used to verify the notebook.

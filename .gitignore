@@ -8,9 +8,12 @@ data/
 *.tif
 *.tiff
 *.webp
-# ...but keep the tiny public test samples
+# ...but keep the tiny public test samples and the README screenshots
 !samples/images/*.jpg
 !samples/images/*.png
+!docs/images/
+!docs/images/*.jpg
+!docs/images/*.png
 
 # Model weights
 *.pt
