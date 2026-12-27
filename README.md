@@ -90,9 +90,11 @@ On Linux/macOS the console script is `.venv/bin/yolo-auto-annotate` (or use
 `python -m yolo_auto_annotate` everywhere).
 
 > **Speed:** SAM runs at its own resolution (1024 px) and is slow on CPU
-> (roughly a minute per image in our local tests even after warm-up). Use a
-> GPU (`--device 0` or `--device cuda:0`) when available. With 5 sample images
-> on CPU, expect several minutes for the default YOLO + SAM run.
+> (roughly a minute per image in our local tests even after warm-up). On a
+> Colab **T4 GPU** the 5 sample images took 14.4 s (plus ~1–2 min for the first
+> install/weight download); with 5 sample images on CPU expect roughly 8
+> minutes. Use a GPU (`--device 0` or `--device cuda:0`, or a Colab GPU
+> runtime) when available.
 
 Actual end-of-run output of the default YOLO + SAM run on the 5 bundled
 samples (local CPU run into `outputs/local_v2_sam`; shown here with the
@@ -845,14 +847,27 @@ so the plain run stays fast and offline.
   (precision/recall 0.6667, 6 failed cases), preview with queue + evaluation
   summaries, and a zip containing `annotations/`, `images/`, `review_queue/`
   (6 files) and `evaluation/` (4 files).
-- **Not re-run in Google Colab for v2:** the v1 notebook was uploaded and run
-  in Colab; the v2 notebook keeps the same cell layout and was executed
-  locally as above. The SAM path inside the notebook is the same
-  `run_annotation` pipeline verified by the real-weight CLI and integration
-  runs.
+- **Notebook executed in Google Colab (v2, default settings), T4 GPU:** the
+  generated notebook was uploaded to Colab and run top to bottom with
+  **Runtime ▸ Run all** and the untouched defaults (`SAM_MODEL="sam2.1_t.pt"`,
+  `DEVICE=""`). Outputs: install cell downloaded `ultralytics>=8.4.0` and
+  imported the bundled `yolo_auto_annotate 0.2.0` (`Running in Colab: True`);
+  Drive mounted (`DRIVE_MOUNTED = True`, after the user granted Drive access);
+  the annotation cell downloaded `yolo26n.pt` and `sam2.1_t.pt` and finished
+  the 5 samples in **14.4 s** — 5 processed, 19 polygon objects, 2 queued
+  (`horses.jpg`, `dog.jpg`), `Pipeline : YOLO + SAM (sam2.1_t.pt)`; the
+  preview cell showed 3 annotated images (bus, dog, eagle) and printed the
+  queue summary (2 pending) and `Evaluation: no metrics.json`; the zip cell
+  wrote a 898.0 KB zip (`annotations/` 7 files, `images/` 5 files,
+  `review_queue/` 6 files, no `evaluation/`), and the browser download of that
+  zip was checked locally: 18 entries, valid JPEGs, all 7 JSONs are polygons
+  in bounds with `imagePath` rewritten to `../images/...`, `queue.json`
+  counts `{pending: 2, reviewed: 0, total: 2}`, and LabelMe 6.3.1 loaded all 7.
+  The saved Drive notebook reopened with every cell output and preview image
+  intact.
 - **Not automated:** visually checking the shapes inside the LabelMe desktop
-  GUI — open `outputs/local_v2_sam` or the extracted zip with LabelMe to do
-  that.
+  GUI — open `outputs/local_v2_sam`, `outputs/local_v2_sam/review_queue/annotations`
+  or the extracted zip with LabelMe to do that.
 
 ---
 
@@ -862,9 +877,9 @@ so the plain run stays fast and offline.
   use, so the first run of a given model needs internet access (or
   pre-download the `.pt` and pass its path). Custom YOLO and SAM `.pt` files
   work the same way.
-- **SAM speed:** on CPU SAM takes roughly a minute per image in our tests;
-  use a GPU runtime/machine for real folders. YOLO-only runs (`--sam-model ""`)
-  are much faster.
+- **SAM speed:** on CPU SAM takes roughly a minute per image in our tests; a
+  Colab T4 GPU ran the 5 samples in 14.4 s. Use a GPU runtime/machine for real
+  folders. YOLO-only runs (`--sam-model ""`) are much faster.
 - **SAM quality:** SAM masks follow the prompt boxes from YOLO — a wrong or
   loose box gives a wrong/loose polygon. Detections without a usable clipped
   box are skipped; labels and confidences are never produced or changed by SAM.
