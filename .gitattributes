@@ -1,0 +1,11 @@
+# Normalize text files to LF in the repository and in every working tree, so the
+# source embedded in notebooks/auto_annotate.ipynb matches src/ byte-for-byte
+# on Windows, Linux and macOS regardless of the local core.autocrlf setting.
+* text=auto eol=lf
+
+# Binary assets (never normalize line endings)
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.pt binary
+*.zip binary
